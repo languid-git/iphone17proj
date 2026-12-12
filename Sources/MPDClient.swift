@@ -7,6 +7,8 @@ struct MPDStatus {
     var state = "stop"          // play, pause, stop
     var volume: Int?           // nil when the server has no volume control (mixer_type "none")
     var random = false
+    var bitrate: Int?          // kbps as reported by the server (nil / 0 = unknown)
+    var audio: String?         // "samplerate:bits:channels", e.g. "96000:24:2"
     var elapsed: Double = 0
     var duration: Double = 0
     var songID: Int?
@@ -25,6 +27,8 @@ struct MPDStatus {
                 let n = Int(v) ?? -1
                 volume = n >= 0 ? n : nil
             case "random": random = (v == "1")
+            case "bitrate": bitrate = Int(v)
+            case "audio": audio = v
             case "elapsed": elapsed = Double(v) ?? 0
             case "duration": duration = Double(v) ?? 0
             case "songid": songID = Int(v)
@@ -44,6 +48,8 @@ struct MPDSong: Identifiable, Hashable {
     var title: String?
     var artist: String?
     var album: String?
+    var albumArtist: String?
+    var artistList: [String] = []   // every Artist tag (songs can have several)
     var duration: Double = 0
     var queueID: Int?
     var pos: Int?
@@ -58,7 +64,10 @@ struct MPDSong: Identifiable, Hashable {
     mutating func apply(_ key: String, _ value: String) {
         switch key {
         case "Title": title = value
-        case "Artist": artist = value
+        case "Artist":
+            if artist == nil { artist = value }        // the first listed artist is the main one
+            artistList.append(value)
+        case "AlbumArtist": if albumArtist == nil { albumArtist = value }
         case "Album": album = value
         case "duration": duration = Double(value) ?? duration
         case "Time": if duration == 0 { duration = Double(value) ?? 0 }
@@ -88,6 +97,7 @@ enum QueueSource {
     case files([String])          // known songs
     case folder(String)           // everything under a folder
     case filters([TagFilter])     // an artist, album or genre
+    case playlist(String)         // a stored playlist, in its own order
 }
 
 extension QueueSource {
@@ -97,6 +107,7 @@ extension QueueSource {
         case .files(let f): return "file|\(f.count)|\(f.first ?? "")"
         case .folder(let p): return "dir|\(p)"
         case .filters(let f): return "flt|" + f.map { "\($0.tag)=\($0.value)" }.joined(separator: "&")
+        case .playlist(let name): return "pl|\(name)"
         }
     }
 }
@@ -117,6 +128,30 @@ enum LibraryEntry: Identifiable {
         case .directory(let d): return "d|\(d)"
         case .song(let s): return "s|\(s.file)"
         case .playlist(let p): return "p|\(p)"
+        }
+    }
+}
+
+extension MPDStatus {
+    /// Playback format as text, e.g. "96 kHz / 24-bit", "44.1 kHz / 32-bit float", "DSD64".
+    /// This is the format MPD is sending to the output (after any conversion MPD does).
+    var audioFormat: String? {
+        guard let audio, !audio.isEmpty else { return nil }
+        let p = audio.split(separator: ":").map(String.init)
+
+        // Newer MPD reports DSD as "dsd64:2"
+        if let first = p.first, first.lowercased().hasPrefix("dsd") { return first.uppercased() }
+
+        guard p.count >= 2, let rate = Int(p[0]), rate > 0 else { return nil }
+
+        // Older MPD reports DSD as "2822400:dsd:2"
+        if p[1].lowercased() == "dsd" { return "DSD\(rate / 44100)" }
+
+        let kHz = String(format: "%g", Double(rate) / 1000)       // 44.1, 48, 96, 192
+        switch p[1] {
+        case "f": return "\(kHz) kHz / 32-bit float"
+        case "": return "\(kHz) kHz"
+        default: return "\(kHz) kHz / \(p[1])-bit"
         }
     }
 }
@@ -326,6 +361,23 @@ actor MPDClient {
     func seek(to seconds: Double) async throws { try await command("seekcur \(seconds)") }
     func setVolume(_ v: Int) async throws { try await command("setvol \(max(0, min(100, v)))") }
     func setRandom(_ on: Bool) async throws { try await command("random \(on ? 1 : 0)") }
+    func stop() async throws { try await command("stop") }
+
+    // MARK: stored playlists
+
+    func listPlaylists() async throws -> [String] {
+        let pairs = try await command("listplaylists")
+        return pairs.filter { $0.0 == "playlist" }.map { $0.1 }
+            .sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
+    }
+
+    /// Songs of a stored playlist, in playlist order.
+    func playlistSongs(_ name: String) async throws -> [MPDSong] {
+        let pairs = try await command("listplaylistinfo \(Self.quote(name))", timeout: 30)
+        return Self.parseEntries(pairs).compactMap { entry -> MPDSong? in
+            if case .song(let s) = entry { return s } else { return nil }
+        }
+    }
 
     // MARK: audio outputs
 
@@ -429,6 +481,8 @@ actor MPDClient {
             return pairs.filter { $0.0 == "file" }.map { $0.1 }
         case .filters(let filters):
             return try await songs(matching: filters).map(\.file)
+        case .playlist(let name):
+            return try await playlistSongs(name).map(\.file)
         }
     }
 

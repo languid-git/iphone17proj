@@ -301,6 +301,14 @@ final class PlayerModel: ObservableObject {
         }
     }
 
+    /// Jumps within the current song, e.g. -10 or +10 seconds. Never skips past the end.
+    func skip(by seconds: Double) {
+        let limit = status.duration > 0 ? status.duration - 0.5 : Double.greatestFiniteMagnitude
+        let target = max(0, min(elapsed + seconds, limit))
+        Haptics.tap()
+        perform { try await $0.seek(to: target) }
+    }
+
     func togglePlayPause() {
         let state = status.state
         perform { c in

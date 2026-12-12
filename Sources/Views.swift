@@ -63,6 +63,30 @@ struct NowPlayingView: View {
 
     @AppStorage("volumeControlMode") private var volumeMode = "auto"
 
+    @AppStorage("showAudioInfo") private var showAudioInfo = true
+
+    private var stopped: Bool { model.status.state == "stop" }
+
+    /// e.g. "FLAC · 96 kHz / 24-bit · 2304 kbps". Built as a String so numbers never get locale grouping.
+    private var audioInfo: String? {
+        guard let file = model.current?.file else { return nil }
+        var parts: [String] = []
+        let ext = (file as NSString).pathExtension.uppercased()
+        if !ext.isEmpty, ext.count <= 5 { parts.append(ext) }
+        if let format = model.status.audioFormat { parts.append(format) }
+        if let kbps = model.status.bitrate, kbps > 0 { parts.append("\(kbps) kbps") }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
+    }
+
+    private func transportButton(_ symbol: String, label: String, enabled: Bool = true,
+                                 action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: symbol).frame(width: 38, height: 44)
+        }
+        .disabled(!enabled)
+        .accessibilityLabel(label)
+    }
+
     /// Automatic: show the slider only if the server reports a volume (i.e. MPD has a mixer).
     /// If the output's volume is handled by external hardware, MPD reports none and the slider is hidden.
     private var showVolume: Bool {
@@ -97,7 +121,8 @@ struct NowPlayingView: View {
         VStack(spacing: 24) {
             HStack {
                 ServerMenu()
-                Spacer()
+                Spacer(minLength: 12)
+                OutputMenu()
             }
             Spacer()
             Image(systemName: "music.note")
@@ -114,6 +139,12 @@ struct NowPlayingView: View {
 
             // Seek slider
             VStack(spacing: 2) {
+                if showAudioInfo, let info = audioInfo {
+                    Text(info)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
                 Slider(value: $scrub, in: 0...max(model.status.duration, 1)) { editing in
                     scrubbing = editing
                     if !editing {
@@ -132,19 +163,29 @@ struct NowPlayingView: View {
             }
             .padding(.horizontal)
 
-            HStack(spacing: 40) {
-                Button { model.perform { try await $0.previous() } } label: {
-                    Image(systemName: "backward.fill")
+            HStack(spacing: 10) {
+                transportButton("gobackward.10", label: "Back 10 seconds", enabled: !stopped) {
+                    model.skip(by: -10)
+                }
+                transportButton("backward.fill", label: "Previous track") {
+                    model.perform { try await $0.previous() }
+                }
+                transportButton("stop.fill", label: "Stop", enabled: !stopped) {
+                    model.perform { try await $0.stop() }
                 }
                 Button { model.togglePlayPause() } label: {
                     Image(systemName: model.status.isPlaying ? "pause.circle.fill" : "play.circle.fill")
                         .font(.system(size: 64))
                 }
-                Button { model.perform { try await $0.next() } } label: {
-                    Image(systemName: "forward.fill")
+                .accessibilityLabel(model.status.isPlaying ? "Pause" : "Play")
+                transportButton("forward.fill", label: "Next track") {
+                    model.perform { try await $0.next() }
+                }
+                transportButton("goforward.10", label: "Forward 10 seconds", enabled: !stopped) {
+                    model.skip(by: 10)
                 }
             }
-            .font(.title)
+            .font(.title2)
 
             randomButton
 
@@ -198,6 +239,13 @@ struct QueueDragItem: Codable, Transferable {
 struct QueueView: View {
     @EnvironmentObject var model: PlayerModel
 
+    @State private var confirmClear = false
+
+    private var clearMessage: String {            // String, so no locale grouping of the count
+        model.queue.count == 1 ? "This removes the song from the queue."
+                               : "This removes all \(model.queue.count) songs from the queue."
+    }
+
     private var queueTitle: String { "Queue (\(model.queue.count))" }   // String: no locale grouping
 
     /// Row id of the song MPD is playing (or paused on), if it's in the queue.
@@ -223,7 +271,8 @@ struct QueueView: View {
                                 VStack(alignment: .leading) {
                                     Text(song.displayTitle)
                                         .foregroundStyle(isCurrent ? Color.accentColor : Color.primary)
-                                    Text(song.artist ?? "").font(.caption).foregroundStyle(.secondary)
+                                    Text([song.artist, song.album].compactMap { $0 }.joined(separator: " — "))
+                                        .font(.caption).foregroundStyle(.secondary).lineLimit(1)
                                 }
                                 Spacer()
                                 if isCurrent {
@@ -240,11 +289,6 @@ struct QueueView: View {
                         let ids = offsets.compactMap { model.queue[$0].queueID }
                         model.perform { c in for id in ids { try await c.deleteID(id) } }
                     }
-                    // Reordering with the Edit button's drag handles
-                    .onMove { from, to in
-                        guard let i = from.first, let id = model.queue[i].queueID else { return }
-                        model.moveQueueItem(id: id, toInsertionIndex: to)
-                    }
                     // Reordering by long-pressing a row and dropping it elsewhere
                     .dropDestination(for: QueueDragItem.self) { items, index in
                         guard let item = items.first else { return }
@@ -253,8 +297,7 @@ struct QueueView: View {
                 }
                 .navigationTitle(queueTitle)
                 .toolbar {
-                    ToolbarItem(placement: .topBarLeading) { EditButton() }
-                    ToolbarItemGroup(placement: .topBarTrailing) {
+                    ToolbarItem(placement: .topBarLeading) {
                         Button {
                             if let id = currentRowID {
                                 withAnimation { proxy.scrollTo(id, anchor: .center) }
@@ -264,9 +307,20 @@ struct QueueView: View {
                         }
                         .disabled(currentRowID == nil)
                         .accessibilityLabel("Scroll to current song")
-
-                        Button("Clear", role: .destructive) { model.perform { try await $0.clearQueue() } }
                     }
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button("Clear", role: .destructive) { confirmClear = true }
+                            .disabled(model.queue.isEmpty)
+                    }
+                }
+                .confirmationDialog("Clear the queue?", isPresented: $confirmClear,
+                                    titleVisibility: .visible) {
+                    Button("Clear Queue", role: .destructive) {
+                        model.perform(toast: "Queue cleared") { try await $0.clearQueue() }
+                    }
+                    Button("Cancel", role: .cancel) { }
+                } message: {
+                    Text(clearMessage)
                 }
             }
         }
@@ -281,6 +335,8 @@ enum LibraryRoute: Hashable {
     case genres
     case albums(title: String, filters: [TagFilter])
     case tracks(title: String, filters: [TagFilter])
+    case playlists
+    case playlist(String)
 }
 
 enum LoadState {
@@ -362,37 +418,49 @@ extension View {
     func rowFlash(_ id: String) -> some View { modifier(RowFlash(id: id)) }
 }
 
+/// Maps a library route to its screen. Shared by the Library and Search tabs.
+struct LibraryDestination: View {
+    let route: LibraryRoute
+
+    var body: some View {
+        switch route {
+        case .folder(let path): FolderView(path: path)
+        case .artists: NameListView(kind: .artists)
+        case .genres: NameListView(kind: .genres)
+        case .albums(let title, let filters): AlbumListView(title: title, filters: filters)
+        case .tracks(let title, let filters): TrackListView(title: title, filters: filters)
+        case .playlists: PlaylistListView()
+        case .playlist(let name): PlaylistTracksView(name: name)
+        }
+    }
+}
+
 struct LibraryView: View {
     @EnvironmentObject var store: ProfileStore
 
     var body: some View {
         NavigationStack {
             List {
-                Section("Browse by") {
-                    NavigationLink(value: LibraryRoute.artists) {
-                        Label("Artists", systemImage: "music.mic")
-                    }
+                Section("Browse by") {          // alphabetical
                     NavigationLink(value: LibraryRoute.albums(title: "Albums", filters: [])) {
                         Label("Albums", systemImage: "square.stack")
                     }
-                    NavigationLink(value: LibraryRoute.genres) {
-                        Label("Genres", systemImage: "tag")
+                    NavigationLink(value: LibraryRoute.artists) {
+                        Label("Artists", systemImage: "music.mic")
                     }
                     NavigationLink(value: LibraryRoute.folder("")) {
                         Label("Folders", systemImage: "folder")
                     }
+                    NavigationLink(value: LibraryRoute.genres) {
+                        Label("Genres", systemImage: "tag")
+                    }
+                    NavigationLink(value: LibraryRoute.playlists) {
+                        Label("Playlists", systemImage: "music.note.list")
+                    }
                 }
             }
             .navigationTitle("Library")
-            .navigationDestination(for: LibraryRoute.self) { route in
-                switch route {
-                case .folder(let path): FolderView(path: path)
-                case .artists: NameListView(kind: .artists)
-                case .genres: NameListView(kind: .genres)
-                case .albums(let title, let filters): AlbumListView(title: title, filters: filters)
-                case .tracks(let title, let filters): TrackListView(title: title, filters: filters)
-                }
-            }
+            .navigationDestination(for: LibraryRoute.self) { LibraryDestination(route: $0) }
         }
         .id(store.selectedID)    // drop cached folders/albums when the active server changes
     }
@@ -593,68 +661,205 @@ struct TrackListView: View {
     }
 }
 
+// MARK: Playlists
+
+struct PlaylistListView: View {
+    @EnvironmentObject var model: PlayerModel
+    @State private var names: [String] = []
+    @State private var state: LoadState = .idle
+
+    var body: some View {
+        List(names, id: \.self) { name in
+            let source = QueueSource.playlist(name)
+            NavigationLink(value: LibraryRoute.playlist(name)) {
+                Label(name, systemImage: "music.note.list")
+            }
+            .queueActions(source, name: name)
+            .rowFlash(source.rowID)
+        }
+        .navigationTitle("Playlists")
+        .overlay { LoadOverlay(state: state, isEmpty: names.isEmpty, emptyText: "No saved playlists") }
+        .task(id: model.connected) {
+            guard model.connected else { state = .idle; return }
+            state = .loading
+            do {
+                names = try await model.client.listPlaylists()
+                state = .loaded
+            } catch {
+                state = .failed(error.localizedDescription)
+            }
+        }
+    }
+}
+
+struct PlaylistTracksView: View {
+    let name: String
+
+    @EnvironmentObject var model: PlayerModel
+    @State private var songs: [MPDSong] = []
+    @State private var state: LoadState = .idle
+
+    var body: some View {
+        // Playlist order is meaningful, so keep it as stored (no sorting).
+        List(Array(songs.enumerated()), id: \.offset) { index, song in
+            Button {
+                model.enqueue(.files([song.file]), as: .append, name: song.displayTitle)
+            } label: {
+                HStack {
+                    Text(verbatim: "\(index + 1)")
+                        .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                        .frame(width: 28, alignment: .trailing)
+                    VStack(alignment: .leading) {
+                        Text(song.displayTitle)
+                        if let a = song.artist { Text(a).font(.caption).foregroundStyle(.secondary) }
+                    }
+                    Spacer()
+                    if song.duration > 0 {
+                        Text(clock(song.duration)).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                    }
+                }
+            }
+            .foregroundStyle(.primary)
+            .queueActions(.files([song.file]), name: song.displayTitle)
+            .rowFlash(QueueSource.files([song.file]).rowID)
+        }
+        .navigationTitle(name)
+        .toolbar {
+            Menu {
+                QueueMenuItems(source: .playlist(name), name: name)
+            } label: {
+                Image(systemName: "ellipsis.circle")
+            }
+            .disabled(songs.isEmpty)
+        }
+        .overlay { LoadOverlay(state: state, isEmpty: songs.isEmpty, emptyText: "This playlist is empty") }
+        .task(id: model.connected) {
+            guard model.connected else { state = .idle; return }
+            state = .loading
+            do {
+                songs = try await model.client.playlistSongs(name)
+                state = .loaded
+            } catch {
+                state = .failed(error.localizedDescription)
+            }
+        }
+    }
+}
+
 // MARK: - Search
 
 struct SearchView: View {
     @EnvironmentObject var model: PlayerModel
     @EnvironmentObject var store: ProfileStore
     @State private var query = ""
-    @State private var results: [MPDSong] = []
+    @State private var results = SearchResults()
     @State private var searching = false
     @State private var added: Set<String> = []
     @State private var error: String?
 
     var body: some View {
         NavigationStack {
-            List(results) { song in
-                Button {
-                    added.insert(song.file)
-                    model.enqueue(.files([song.file]), as: .append, name: song.displayTitle)
-                } label: {
-                    HStack {
-                        VStack(alignment: .leading) {
-                            Text(song.displayTitle)
-                            Text([song.artist, song.album].compactMap { $0 }.joined(separator: " — "))
-                                .font(.caption).foregroundStyle(.secondary)
-                        }
-                        Spacer()
-                        if added.contains(song.file) {
-                            Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
-                        } else {
-                            Image(systemName: "plus.circle").foregroundStyle(.secondary)
+            List {
+                if !results.artists.isEmpty {
+                    Section("Artists") {
+                        ForEach(results.artists) { hit in
+                            // Tapping an artist shows all of their tracks.
+                            NavigationLink(value: LibraryRoute.tracks(title: hit.name, filters: hit.filters)) {
+                                Label(hit.name, systemImage: "music.mic")
+                            }
+                            .queueActions(.filters(hit.filters), name: hit.name)
+                            .rowFlash(QueueSource.filters(hit.filters).rowID)
                         }
                     }
                 }
-                .foregroundStyle(.primary)
-                .queueActions(.files([song.file]), name: song.displayTitle)
-                .rowFlash(QueueSource.files([song.file]).rowID)
+
+                if !results.albums.isEmpty {
+                    Section("Albums") {
+                        ForEach(results.albums) { hit in
+                            // Tapping an album shows its tracks in disc and track order.
+                            NavigationLink(value: LibraryRoute.tracks(title: hit.album, filters: hit.filters)) {
+                                Label {
+                                    VStack(alignment: .leading) {
+                                        Text(hit.album)
+                                        if let artist = hit.artist {
+                                            Text(artist).font(.caption).foregroundStyle(.secondary)
+                                        }
+                                    }
+                                } icon: {
+                                    Image(systemName: "square.stack")
+                                }
+                            }
+                            .queueActions(.filters(hit.filters), name: hit.album)
+                            .rowFlash(QueueSource.filters(hit.filters).rowID)
+                        }
+                    }
+                }
+
+                if !results.tracks.isEmpty {
+                    Section {
+                        ForEach(results.tracks) { song in
+                            Button {
+                                added.insert(song.file)
+                                model.enqueue(.files([song.file]), as: .append, name: song.displayTitle)
+                            } label: {
+                                HStack {
+                                    VStack(alignment: .leading) {
+                                        Text(song.displayTitle)
+                                        Text([song.artist, song.album].compactMap { $0 }.joined(separator: " — "))
+                                            .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                                    }
+                                    Spacer()
+                                    if added.contains(song.file) {
+                                        Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
+                                    } else {
+                                        Image(systemName: "plus.circle").foregroundStyle(.secondary)
+                                    }
+                                }
+                            }
+                            .foregroundStyle(.primary)
+                            .queueActions(.files([song.file]), name: song.displayTitle)
+                            .rowFlash(QueueSource.files([song.file]).rowID)
+                        }
+                    } header: {
+                        Text("Tracks")
+                    } footer: {
+                        if results.hiddenTracks > 0 {
+                            Text(verbatim: "Showing the first \(results.tracks.count) of \(results.tracks.count + results.hiddenTracks) tracks. Type more to narrow it down.")
+                        }
+                    }
+                }
             }
             .overlay {
                 if let error {
-                    Text(error).foregroundStyle(.red)
-                } else if results.isEmpty && !searching {
-                    if query.trimmingCharacters(in: .whitespaces).isEmpty {
+                    Text(error).foregroundStyle(.red).padding()
+                } else if results.isEmpty {
+                    if searching {
+                        ProgressView()
+                    } else if query.trimmingCharacters(in: .whitespaces).isEmpty {
                         ContentUnavailableView("Search your library", systemImage: "magnifyingglass",
-                                               description: Text("Matches title, artist, album and file name."))
+                                               description: Text("Find artists, albums and tracks."))
                     } else {
                         ContentUnavailableView.search(text: query)
                     }
                 }
             }
             .navigationTitle("Search")
+            .navigationDestination(for: LibraryRoute.self) { LibraryDestination(route: $0) }
             .onChange(of: store.selectedID) { _, _ in
-                query = ""; results = []; added = []; error = nil
+                query = ""; results = SearchResults(); added = []; error = nil
             }
-            .searchable(text: $query, prompt: "Title, artist, album")
+            .searchable(text: $query, prompt: "Artist, album or track")
             .task(id: query) {
                 let term = query.trimmingCharacters(in: .whitespaces)
-                guard term.count >= 2, model.connected else { results = []; return }
+                guard term.count >= 2, model.connected else { results = SearchResults(); return }
                 try? await Task.sleep(nanoseconds: 300_000_000)   // debounce typing
                 if Task.isCancelled { return }
                 searching = true
                 defer { searching = false }
                 do {
-                    results = Array(try await model.client.search(term).prefix(200))
+                    let songs = try await model.client.search(term)
+                    if Task.isCancelled { return }
+                    results = SearchResults.group(songs, term: term)
                     error = nil
                 } catch {
                     if !Task.isCancelled { self.error = error.localizedDescription }
@@ -687,12 +892,60 @@ struct ServerMenu: View {
         } label: {
             HStack(spacing: 6) {
                 Circle().fill(model.connected ? Color.green : Color.orange).frame(width: 8, height: 8)
-                Text(store.selected?.name ?? "No server")
+                Text(store.selected?.name ?? "No server").lineLimit(1)
                 Image(systemName: "chevron.down").font(.caption2)
             }
             .font(.subheadline)
         }
         .disabled(store.profiles.isEmpty)
+    }
+}
+
+// MARK: - Output picker (Now Playing)
+
+struct OutputMenu: View {
+    @EnvironmentObject var model: PlayerModel
+
+    private var title: String {
+        let on = model.outputs.filter(\.enabled)
+        switch on.count {
+        case 0: return "No output"
+        case 1: return on[0].name
+        default: return "\(on.count) outputs"
+        }
+    }
+
+    var body: some View {
+        Menu {
+            // Tap to switch an output on or off (several can be on at once).
+            ForEach(model.outputs) { output in
+                Button {
+                    model.setOutput(output.id, enabled: !output.enabled)
+                } label: {
+                    if output.enabled {
+                        Label(output.name, systemImage: "checkmark")
+                    } else {
+                        Text(output.name)
+                    }
+                }
+            }
+            if model.outputs.count > 1 {
+                Divider()
+                Menu("Use only\u{2026}") {
+                    ForEach(model.outputs) { output in
+                        Button(output.name) { model.useOnlyOutput(output.id) }
+                    }
+                }
+            }
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: "speaker.wave.2.fill").font(.caption)
+                Text(title).lineLimit(1)
+                Image(systemName: "chevron.down").font(.caption2)
+            }
+            .font(.subheadline)
+        }
+        .disabled(model.outputs.isEmpty)
     }
 }
 
@@ -704,6 +957,7 @@ struct SettingsView: View {
     @State private var editorProfile: ServerProfile?
     @AppStorage("pauseOnCall") private var pauseOnCall = true
     @AppStorage("resumeAfterCall") private var resumeAfterCall = true
+    @AppStorage("showAudioInfo") private var showAudioInfo = true
     @AppStorage("volumeControlMode") private var volumeMode = "auto"
 
     var body: some View {
@@ -780,10 +1034,11 @@ struct SettingsView: View {
                         Text("Always show").tag("always")
                         Text("Always hide").tag("never")
                     }
+                    Toggle("Show file type, format and bitrate", isOn: $showAudioInfo)
                 } header: {
                     Text("Playing screen")
                 } footer: {
-                    Text("Automatic hides the volume slider when the server reports no volume control, for example when the output's volume is handled by your DAC or amplifier.")
+                    Text("Automatic hides the volume slider when the server reports no volume control, for example when the output's volume is handled by your DAC or amplifier. The bitrate shown is the server's reading at the last update, so it can vary during a track.")
                 }
 
                 Section {
