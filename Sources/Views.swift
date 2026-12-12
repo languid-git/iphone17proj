@@ -1,24 +1,54 @@
 import SwiftUI
+import UniformTypeIdentifiers
 
 // MARK: - Root
 
+enum AppTab: Hashable { case playing, queue, library, search, settings }
+
 struct ContentView: View {
-    @EnvironmentObject var model: PlayerModel
-    @EnvironmentObject var store: ProfileStore
+    @State private var tab: AppTab = .playing
 
     var body: some View {
-        TabView {
-            NowPlayingView().tabItem { Label("Playing", systemImage: "play.circle") }
-            QueueView().tabItem { Label("Queue", systemImage: "list.number") }
-            // .id(...) throws away cached folders/results when the active server changes
-            NavigationStack { LibraryView(path: "") }
-                .id(store.selectedID)
+        TabView(selection: $tab) {
+            NowPlayingView()
+                .tabItem { Label("Playing", systemImage: "play.circle") }
+                .tag(AppTab.playing)
+            QueueView()
+                .tabItem { Label("Queue", systemImage: "list.number") }
+                .tag(AppTab.queue)
+            LibraryView()
                 .tabItem { Label("Library", systemImage: "music.note.list") }
+                .tag(AppTab.library)
             SearchView()
-                .id(store.selectedID)
                 .tabItem { Label("Search", systemImage: "magnifyingglass") }
-            SettingsView().tabItem { Label("Settings", systemImage: "gear") }
+                .tag(AppTab.search)
+            SettingsView()
+                .tabItem { Label("Settings", systemImage: "gear") }
+                .tag(AppTab.settings)
         }
+        .overlay(alignment: .bottom) { ToastOverlay() }
+    }
+}
+
+/// Short confirmation message above the tab bar. Kept in its own view so the
+/// tab container isn't re-rendered every time player state changes.
+struct ToastOverlay: View {
+    @EnvironmentObject var model: PlayerModel
+
+    var body: some View {
+        ZStack {
+            if let text = model.toast {
+                Text(text)
+                    .font(.subheadline)
+                    .padding(.horizontal, 14).padding(.vertical, 8)
+                    .background(.thinMaterial, in: Capsule())
+                    .padding(.bottom, 70)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+        .allowsHitTesting(false)
+        .animation(.easeInOut(duration: 0.2), value: model.toast)
     }
 }
 
@@ -30,6 +60,33 @@ struct NowPlayingView: View {
     @State private var editingVolume = false
     @State private var scrub: Double = 0
     @State private var scrubbing = false
+
+    @AppStorage("volumeControlMode") private var volumeMode = "auto"
+
+    /// Automatic: show the slider only if the server reports a volume (i.e. MPD has a mixer).
+    /// If the output's volume is handled by external hardware, MPD reports none and the slider is hidden.
+    private var showVolume: Bool {
+        switch volumeMode {
+        case "always": return true
+        case "never": return false
+        default: return model.status.volume != nil
+        }
+    }
+
+    private var randomButton: some View {
+        let on = model.status.random
+        return Button {
+            model.perform(toast: on ? "Random off" : "Random on") { try await $0.setRandom(!on) }
+        } label: {
+            Image(systemName: "shuffle")
+                .font(.title3)
+                .frame(width: 44, height: 44)
+                .foregroundStyle(on ? Color.white : Color.secondary)
+                .background(on ? Color.accentColor : Color.clear, in: Circle())
+        }
+        .accessibilityLabel("Random")
+        .accessibilityAddTraits(on ? .isSelected : [])
+    }
 
     private func fmt(_ s: Double) -> String {
         let t = Int(max(0, s))
@@ -89,18 +146,22 @@ struct NowPlayingView: View {
             }
             .font(.title)
 
-            HStack {
-                Image(systemName: "speaker.fill")
-                Slider(value: $volume, in: 0...100) { editing in
-                    editingVolume = editing
-                    if !editing {
-                        let v = Int(volume)
-                        model.perform { try await $0.setVolume(v) }
+            randomButton
+
+            if showVolume {
+                HStack {
+                    Image(systemName: "speaker.fill")
+                    Slider(value: $volume, in: 0...100) { editing in
+                        editingVolume = editing
+                        if !editing {
+                            let v = Int(volume)
+                            model.perform { try await $0.setVolume(v) }
+                        }
                     }
+                    Image(systemName: "speaker.wave.3.fill")
                 }
-                Image(systemName: "speaker.wave.3.fill")
+                .padding(.horizontal)
             }
-            .padding(.horizontal)
 
             if let err = model.errorMessage {
                 Text(err).font(.footnote).foregroundStyle(.red)
@@ -111,11 +172,11 @@ struct NowPlayingView: View {
         }
         .padding()
         .onAppear {
-            volume = Double(model.status.volume)
+            volume = Double(model.status.volume ?? 0)
             scrub = model.elapsed
         }
         .onChange(of: model.status.volume) { _, new in
-            if !editingVolume { volume = Double(new) }
+            if !editingVolume, let new { volume = Double(new) }
         }
         .onChange(of: model.elapsed) { _, new in
             if !scrubbing { scrub = new }
@@ -125,63 +186,239 @@ struct NowPlayingView: View {
 
 // MARK: - Queue
 
+/// What gets picked up when you long-press and drag a queue row.
+struct QueueDragItem: Codable, Transferable {
+    let queueID: Int
+
+    static var transferRepresentation: some TransferRepresentation {
+        CodableRepresentation(contentType: .json)
+    }
+}
+
 struct QueueView: View {
     @EnvironmentObject var model: PlayerModel
 
+    private var queueTitle: String { "Queue (\(model.queue.count))" }   // String: no locale grouping
+
+    /// Row id of the song MPD is playing (or paused on), if it's in the queue.
+    private var currentRowID: String? {
+        guard let songID = model.status.songID else { return nil }
+        return model.queue.first { $0.queueID == songID }?.id
+    }
+
     var body: some View {
         NavigationStack {
-            List {
-                ForEach(model.queue) { song in
-                    Button {
-                        if let id = song.queueID { model.perform { try await $0.playID(id) } }
-                    } label: {
-                        HStack {
-                            VStack(alignment: .leading) {
-                                Text(song.displayTitle)
-                                Text(song.artist ?? "").font(.caption).foregroundStyle(.secondary)
+            ScrollViewReader { proxy in
+                List {
+                    ForEach(Array(model.queue.enumerated()), id: \.element.id) { index, song in
+                        let isCurrent = song.queueID == model.status.songID
+                        Button {
+                            if let id = song.queueID { model.perform(flash: "q|\(song.id)") { try await $0.playID(id) } }
+                        } label: {
+                            HStack(spacing: 12) {
+                                Text(verbatim: "\(index + 1)")
+                                    .font(.callout.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                                    .frame(width: 40, alignment: .trailing)
+                                VStack(alignment: .leading) {
+                                    Text(song.displayTitle)
+                                        .foregroundStyle(isCurrent ? Color.accentColor : Color.primary)
+                                    Text(song.artist ?? "").font(.caption).foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                if isCurrent {
+                                    Image(systemName: "speaker.wave.2.fill").foregroundStyle(Color.accentColor)
+                                }
                             }
-                            Spacer()
-                            if song.queueID == model.status.songID {
-                                Image(systemName: "speaker.wave.2.fill").foregroundStyle(.tint)
-                            }
+                            .contentShape(Rectangle())
                         }
+                        .buttonStyle(.plain)
+                        .draggable(QueueDragItem(queueID: song.queueID ?? -1))   // long-press, then drag
+                        .rowFlash("q|\(song.id)")
                     }
-                    .foregroundStyle(.primary)
+                    .onDelete { offsets in
+                        let ids = offsets.compactMap { model.queue[$0].queueID }
+                        model.perform { c in for id in ids { try await c.deleteID(id) } }
+                    }
+                    // Reordering with the Edit button's drag handles
+                    .onMove { from, to in
+                        guard let i = from.first, let id = model.queue[i].queueID else { return }
+                        model.moveQueueItem(id: id, toInsertionIndex: to)
+                    }
+                    // Reordering by long-pressing a row and dropping it elsewhere
+                    .dropDestination(for: QueueDragItem.self) { items, index in
+                        guard let item = items.first else { return }
+                        model.moveQueueItem(id: item.queueID, toInsertionIndex: index)
+                    }
                 }
-                .onDelete { offsets in
-                    let ids = offsets.compactMap { model.queue[$0].queueID }
-                    model.perform { c in for id in ids { try await c.deleteID(id) } }
+                .navigationTitle(queueTitle)
+                .toolbar {
+                    ToolbarItem(placement: .topBarLeading) { EditButton() }
+                    ToolbarItemGroup(placement: .topBarTrailing) {
+                        Button {
+                            if let id = currentRowID {
+                                withAnimation { proxy.scrollTo(id, anchor: .center) }
+                            }
+                        } label: {
+                            Image(systemName: "scope")
+                        }
+                        .disabled(currentRowID == nil)
+                        .accessibilityLabel("Scroll to current song")
+
+                        Button("Clear", role: .destructive) { model.perform { try await $0.clearQueue() } }
+                    }
                 }
-            }
-            .navigationTitle("Queue")
-            .toolbar {
-                Button("Clear", role: .destructive) { model.perform { try await $0.clearQueue() } }
             }
         }
     }
 }
 
-// MARK: - Library (folder browser)
+// MARK: - Library
+
+enum LibraryRoute: Hashable {
+    case folder(String)
+    case artists
+    case genres
+    case albums(title: String, filters: [TagFilter])
+    case tracks(title: String, filters: [TagFilter])
+}
+
+enum LoadState {
+    case idle, loading, loaded
+    case failed(String)
+}
+
+/// Spinner / error / empty-state overlay shared by the library lists.
+struct LoadOverlay: View {
+    let state: LoadState
+    let isEmpty: Bool
+    let emptyText: String
+
+    var body: some View {
+        switch state {
+        case .idle: Text("Not connected").foregroundStyle(.secondary)
+        case .loading: ProgressView()
+        case .failed(let message): Text(message).foregroundStyle(.red).padding()
+        case .loaded: if isEmpty { Text(emptyText).foregroundStyle(.secondary) }
+        }
+    }
+}
+
+private func clock(_ s: Double) -> String {
+    let t = Int(max(0, s))
+    return String(format: "%d:%02d", t / 60, t % 60)
+}
+
+// MARK: Queue actions (long-press menu)
+
+/// The three queue actions, usable inside a contextMenu or a Menu.
+struct QueueMenuItems: View {
+    @EnvironmentObject var model: PlayerModel
+    let source: QueueSource
+    let name: String
+
+    var body: some View {
+        Button {
+            model.enqueue(source, as: .append, name: name)
+        } label: {
+            Label("Add to end of queue", systemImage: "text.badge.plus")
+        }
+        Button {
+            model.enqueue(source, as: .playNext, name: name)
+        } label: {
+            Label("Play next", systemImage: "text.line.first.and.arrowtriangle.forward")
+        }
+        Button {
+            model.enqueue(source, as: .replace, name: name)
+        } label: {
+            Label("Clear queue & play", systemImage: "play.fill")
+        }
+    }
+}
+
+extension View {
+    /// Long-press for: add to end / play next / clear queue and play.
+    func queueActions(_ source: QueueSource, name: String) -> some View {
+        contextMenu { QueueMenuItems(source: source, name: name) }
+    }
+}
+
+/// Highlights a list row green (success) or red (failure) for about a second.
+struct RowFlash: ViewModifier {
+    @EnvironmentObject var model: PlayerModel
+    let id: String
+
+    func body(content: Content) -> some View {
+        content.listRowBackground(color)
+    }
+
+    private var color: Color? {
+        guard let success = model.flashes[id] else { return nil }
+        return (success ? Color.green : Color.red).opacity(0.35)
+    }
+}
+
+extension View {
+    func rowFlash(_ id: String) -> some View { modifier(RowFlash(id: id)) }
+}
 
 struct LibraryView: View {
+    @EnvironmentObject var store: ProfileStore
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section("Browse by") {
+                    NavigationLink(value: LibraryRoute.artists) {
+                        Label("Artists", systemImage: "music.mic")
+                    }
+                    NavigationLink(value: LibraryRoute.albums(title: "Albums", filters: [])) {
+                        Label("Albums", systemImage: "square.stack")
+                    }
+                    NavigationLink(value: LibraryRoute.genres) {
+                        Label("Genres", systemImage: "tag")
+                    }
+                    NavigationLink(value: LibraryRoute.folder("")) {
+                        Label("Folders", systemImage: "folder")
+                    }
+                }
+            }
+            .navigationTitle("Library")
+            .navigationDestination(for: LibraryRoute.self) { route in
+                switch route {
+                case .folder(let path): FolderView(path: path)
+                case .artists: NameListView(kind: .artists)
+                case .genres: NameListView(kind: .genres)
+                case .albums(let title, let filters): AlbumListView(title: title, filters: filters)
+                case .tracks(let title, let filters): TrackListView(title: title, filters: filters)
+                }
+            }
+        }
+        .id(store.selectedID)    // drop cached folders/albums when the active server changes
+    }
+}
+
+// MARK: Folders
+
+struct FolderView: View {
     @EnvironmentObject var model: PlayerModel
     let path: String
     @State private var entries: [LibraryEntry] = []
-    @State private var error: String?
+    @State private var state: LoadState = .idle
 
     var body: some View {
         List(entries) { entry in
             switch entry {
             case .directory(let dir):
-                NavigationLink(value: dir) {
-                    Label((dir as NSString).lastPathComponent, systemImage: "folder")
+                let name = (dir as NSString).lastPathComponent
+                NavigationLink(value: LibraryRoute.folder(dir)) {
+                    Label(name, systemImage: "folder")
                 }
-                .contextMenu {
-                    Button("Add to queue", systemImage: "plus") { model.perform { try await $0.add(dir) } }
-                }
+                .queueActions(.folder(dir), name: name)
+                .rowFlash(QueueSource.folder(dir).rowID)
             case .song(let song):
                 Button {
-                    model.perform { try await $0.add(song.file) }
+                    model.enqueue(.files([song.file]), as: .append, name: song.displayTitle)
                 } label: {
                     VStack(alignment: .leading) {
                         Text(song.displayTitle)
@@ -189,18 +426,170 @@ struct LibraryView: View {
                     }
                 }
                 .foregroundStyle(.primary)
+                .queueActions(.files([song.file]), name: song.displayTitle)
+                .rowFlash(QueueSource.files([song.file]).rowID)
             case .playlist(let name):
                 Label(name, systemImage: "music.note.list")
             }
         }
-        .navigationTitle(path.isEmpty ? "Library" : (path as NSString).lastPathComponent)
-        .navigationDestination(for: String.self) { LibraryView(path: $0) }
+        .navigationTitle(path.isEmpty ? "Folders" : (path as NSString).lastPathComponent)
+        .overlay { LoadOverlay(state: state, isEmpty: entries.isEmpty, emptyText: "This folder is empty") }
         .task(id: model.connected) {
-            guard model.connected else { return }
-            do { entries = try await model.client.listDirectory(path) }
-            catch { self.error = error.localizedDescription }
+            guard model.connected else { state = .idle; return }
+            state = .loading
+            do {
+                entries = try await model.client.listDirectory(path)
+                state = .loaded
+            } catch {
+                state = .failed(error.localizedDescription)
+            }
         }
-        .overlay { if let error { Text(error).foregroundStyle(.red) } }
+    }
+}
+
+// MARK: Artists / Genres
+
+struct NameListView: View {
+    enum Kind { case artists, genres }
+    let kind: Kind
+
+    @EnvironmentObject var model: PlayerModel
+    @State private var names: [String] = []
+    @State private var tag = "AlbumArtist"
+    @State private var state: LoadState = .idle
+
+    var body: some View {
+        List(names, id: \.self) { name in
+            let filters = [TagFilter(tag: tag, value: name)]
+            NavigationLink(value: LibraryRoute.albums(title: name, filters: filters)) {
+                Text(name)
+            }
+            .queueActions(.filters(filters), name: name)
+            .rowFlash(QueueSource.filters(filters).rowID)
+        }
+        .navigationTitle(kind == .artists ? "Artists" : "Genres")
+        .overlay {
+            LoadOverlay(state: state, isEmpty: names.isEmpty,
+                        emptyText: kind == .artists ? "No artists found" : "No genres found")
+        }
+        .task(id: model.connected) {
+            guard model.connected else { state = .idle; return }
+            state = .loading
+            do {
+                switch kind {
+                case .artists:
+                    let result = try await model.client.listArtists()
+                    tag = result.tag
+                    names = result.names
+                case .genres:
+                    tag = "Genre"
+                    names = try await model.client.listValues("genre")
+                }
+                state = .loaded
+            } catch {
+                state = .failed(error.localizedDescription)
+            }
+        }
+    }
+}
+
+// MARK: Albums
+
+struct AlbumListView: View {
+    let title: String
+    let filters: [TagFilter]      // empty = every album
+
+    @EnvironmentObject var model: PlayerModel
+    @State private var albums: [String] = []
+    @State private var state: LoadState = .idle
+
+    var body: some View {
+        List(albums, id: \.self) { album in
+            let albumFilters = filters + [TagFilter(tag: "Album", value: album)]
+            NavigationLink(value: LibraryRoute.tracks(title: album, filters: albumFilters)) {
+                Label(album, systemImage: "square.stack")
+            }
+            .queueActions(.filters(albumFilters), name: album)
+            .rowFlash(QueueSource.filters(albumFilters).rowID)
+        }
+        .navigationTitle(title)
+        .toolbar {
+            if !filters.isEmpty {
+                Menu {
+                    QueueMenuItems(source: .filters(filters), name: title)
+                } label: {
+                    Image(systemName: "ellipsis.circle")
+                }
+            }
+        }
+        .overlay { LoadOverlay(state: state, isEmpty: albums.isEmpty, emptyText: "No albums found") }
+        .task(id: model.connected) {
+            guard model.connected else { state = .idle; return }
+            state = .loading
+            do {
+                albums = try await model.client.listValues("album", filters: filters)
+                state = .loaded
+            } catch {
+                state = .failed(error.localizedDescription)
+            }
+        }
+    }
+}
+
+// MARK: Tracks
+
+struct TrackListView: View {
+    let title: String
+    let filters: [TagFilter]
+
+    @EnvironmentObject var model: PlayerModel
+    @State private var songs: [MPDSong] = []
+    @State private var state: LoadState = .idle
+
+    var body: some View {
+        List(songs) { song in
+            Button {
+                model.enqueue(.files([song.file]), as: .append, name: song.displayTitle)
+            } label: {
+                HStack {
+                    Text(verbatim: song.track > 0 ? String(song.track) : "")
+                        .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                        .frame(width: 28, alignment: .trailing)
+                    VStack(alignment: .leading) {
+                        Text(song.displayTitle)
+                        if let a = song.artist { Text(a).font(.caption).foregroundStyle(.secondary) }
+                    }
+                    Spacer()
+                    if song.duration > 0 {
+                        Text(clock(song.duration)).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                    }
+                }
+            }
+            .foregroundStyle(.primary)
+            .queueActions(.files([song.file]), name: song.displayTitle)
+                .rowFlash(QueueSource.files([song.file]).rowID)
+        }
+        .navigationTitle(title)
+        .toolbar {
+            Menu {
+                // Uses the songs already on screen, in the order shown.
+                QueueMenuItems(source: .files(songs.map(\.file)), name: title)
+            } label: {
+                Image(systemName: "ellipsis.circle")
+            }
+            .disabled(songs.isEmpty)
+        }
+        .overlay { LoadOverlay(state: state, isEmpty: songs.isEmpty, emptyText: "No songs found") }
+        .task(id: model.connected) {
+            guard model.connected else { state = .idle; return }
+            state = .loading
+            do {
+                songs = try await model.client.songs(matching: filters)
+                state = .loaded
+            } catch {
+                state = .failed(error.localizedDescription)
+            }
+        }
     }
 }
 
@@ -208,6 +597,7 @@ struct LibraryView: View {
 
 struct SearchView: View {
     @EnvironmentObject var model: PlayerModel
+    @EnvironmentObject var store: ProfileStore
     @State private var query = ""
     @State private var results: [MPDSong] = []
     @State private var searching = false
@@ -219,7 +609,7 @@ struct SearchView: View {
             List(results) { song in
                 Button {
                     added.insert(song.file)
-                    model.perform { try await $0.add(song.file) }
+                    model.enqueue(.files([song.file]), as: .append, name: song.displayTitle)
                 } label: {
                     HStack {
                         VStack(alignment: .leading) {
@@ -236,6 +626,8 @@ struct SearchView: View {
                     }
                 }
                 .foregroundStyle(.primary)
+                .queueActions(.files([song.file]), name: song.displayTitle)
+                .rowFlash(QueueSource.files([song.file]).rowID)
             }
             .overlay {
                 if let error {
@@ -250,6 +642,9 @@ struct SearchView: View {
                 }
             }
             .navigationTitle("Search")
+            .onChange(of: store.selectedID) { _, _ in
+                query = ""; results = []; added = []; error = nil
+            }
             .searchable(text: $query, prompt: "Title, artist, album")
             .task(id: query) {
                 let term = query.trimmingCharacters(in: .whitespaces)
@@ -307,6 +702,9 @@ struct SettingsView: View {
     @EnvironmentObject var model: PlayerModel
     @EnvironmentObject var store: ProfileStore
     @State private var editorProfile: ServerProfile?
+    @AppStorage("pauseOnCall") private var pauseOnCall = true
+    @AppStorage("resumeAfterCall") private var resumeAfterCall = true
+    @AppStorage("volumeControlMode") private var volumeMode = "auto"
 
     var body: some View {
         NavigationStack {
@@ -343,6 +741,28 @@ struct SettingsView: View {
                         Button("Disconnect", role: .destructive) { model.disconnect() }
                     }
                 }
+
+                Section {
+                    Picker("Volume control", selection: $volumeMode) {
+                        Text("Automatic").tag("auto")
+                        Text("Always show").tag("always")
+                        Text("Always hide").tag("never")
+                    }
+                } header: {
+                    Text("Playing screen")
+                } footer: {
+                    Text("Automatic hides the volume slider when the server reports no volume control, for example when the output's volume is handled by your DAC or amplifier.")
+                }
+
+                Section {
+                    Toggle("Pause during phone calls", isOn: $pauseOnCall)
+                    Toggle("Resume after call ends", isOn: $resumeAfterCall)
+                        .disabled(!pauseOnCall)
+                } header: {
+                    Text("Phone calls")
+                } footer: {
+                    Text("Pauses playback when a call starts ringing. Works for cellular, FaceTime and other calls that use the iPhone's call screen. It resumes only if the call is what paused the music.")
+                }
             }
             .navigationTitle("Settings")
             .sheet(item: $editorProfile) { p in
@@ -363,7 +783,7 @@ struct SettingsView: View {
                 HStack {
                     VStack(alignment: .leading, spacing: 2) {
                         Text(p.name)
-                        Text("\(p.host):\(p.port)").font(.caption).foregroundStyle(.secondary)
+                        Text(verbatim: "\(p.host):\(p.port)").font(.caption).foregroundStyle(.secondary)
                     }
                     Spacer()
                     if p.id == store.selectedID {

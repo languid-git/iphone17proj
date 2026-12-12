@@ -12,6 +12,7 @@ import UIKit
 final class NowPlayingController {
     private var player: AVAudioPlayer?
     private var commandsConfigured = false
+    private var interruptionObserver: NSObjectProtocol?
     private let artwork = NowPlayingController.makeArtwork()
 
     // MARK: remote commands
@@ -56,6 +57,17 @@ final class NowPlayingController {
             let session = AVAudioSession.sharedInstance()
             try session.setCategory(.playback, mode: .default)
             try session.setActive(true)
+            if interruptionObserver == nil {
+                // Phone calls (and alarms, Siri...) interrupt our audio session. When the
+                // interruption ends, take the session back so lock-screen controls keep working.
+                interruptionObserver = NotificationCenter.default.addObserver(
+                    forName: AVAudioSession.interruptionNotification, object: nil, queue: .main
+                ) { [weak self] note in
+                    let raw = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt
+                    guard raw == AVAudioSession.InterruptionType.ended.rawValue else { return }
+                    Task { @MainActor in self?.reactivate() }
+                }
+            }
             if player == nil {
                 let p = try AVAudioPlayer(data: Self.silentWAV())
                 p.numberOfLoops = -1
@@ -65,6 +77,12 @@ final class NowPlayingController {
         } catch {
             print("Audio session error: \(error)")
         }
+    }
+
+    private func reactivate() {
+        guard player != nil else { return }      // not connected: nothing to restore
+        try? AVAudioSession.sharedInstance().setActive(true)
+        player?.play()
     }
 
     func stop() {

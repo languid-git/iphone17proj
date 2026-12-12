@@ -5,10 +5,12 @@ import Network
 
 struct MPDStatus {
     var state = "stop"          // play, pause, stop
-    var volume = 0
+    var volume: Int?           // nil when the server has no volume control (mixer_type "none")
+    var random = false
     var elapsed: Double = 0
     var duration: Double = 0
     var songID: Int?
+    var songPos: Int?          // position of the current song in the queue (0-based)
     var queueVersion = 0
 
     var isPlaying: Bool { state == "play" }
@@ -18,10 +20,15 @@ struct MPDStatus {
         for (k, v) in pairs {
             switch k {
             case "state": state = v
-            case "volume": volume = Int(v) ?? 0
+            case "volume":
+                // Newer MPD omits the line when there is no mixer; older ones send -1.
+                let n = Int(v) ?? -1
+                volume = n >= 0 ? n : nil
+            case "random": random = (v == "1")
             case "elapsed": elapsed = Double(v) ?? 0
             case "duration": duration = Double(v) ?? 0
             case "songid": songID = Int(v)
+            case "song": songPos = Int(v)
             case "playlist": queueVersion = Int(v) ?? 0
             case "time": // older servers: "elapsed:total"
                 let p = v.split(separator: ":")
@@ -40,6 +47,8 @@ struct MPDSong: Identifiable, Hashable {
     var duration: Double = 0
     var queueID: Int?
     var pos: Int?
+    var track: Int = 0
+    var disc: Int = 0
 
     var id: String { "\(queueID ?? -1)|\(file)" }
     var displayTitle: String {
@@ -55,9 +64,40 @@ struct MPDSong: Identifiable, Hashable {
         case "Time": if duration == 0 { duration = Double(value) ?? 0 }
         case "Id": queueID = Int(value)
         case "Pos": pos = Int(value)
+        case "Track": track = Int(value.split(separator: "/").first ?? "") ?? 0
+        case "Disc": disc = Int(value.split(separator: "/").first ?? "") ?? 0
         default: break
         }
     }
+}
+
+enum QueueMode {
+    case append      // add to the end of the queue
+    case playNext    // insert right after the current song
+    case replace     // clear the queue, add, and start playing
+}
+
+enum QueueSource {
+    case files([String])          // known songs
+    case folder(String)           // everything under a folder
+    case filters([TagFilter])     // an artist, album or genre
+}
+
+extension QueueSource {
+    /// Identifies the list row this source came from, so the UI can flash it.
+    var rowID: String {
+        switch self {
+        case .files(let f): return "file|\(f.count)|\(f.first ?? "")"
+        case .folder(let p): return "dir|\(p)"
+        case .filters(let f): return "flt|" + f.map { "\($0.tag)=\($0.value)" }.joined(separator: "&")
+        }
+    }
+}
+
+/// One "tag == value" condition used to browse the library (e.g. Artist == "Bowie").
+struct TagFilter: Hashable {
+    let tag: String
+    let value: String
 }
 
 enum LibraryEntry: Identifiable {
@@ -278,9 +318,117 @@ actor MPDClient {
     func previous() async throws { try await command("previous") }
     func seek(to seconds: Double) async throws { try await command("seekcur \(seconds)") }
     func setVolume(_ v: Int) async throws { try await command("setvol \(max(0, min(100, v)))") }
+    func setRandom(_ on: Bool) async throws { try await command("random \(on ? 1 : 0)") }
     func add(_ uri: String) async throws { try await command("add \(Self.quote(uri))") }
     func clearQueue() async throws { try await command("clear") }
     func deleteID(_ id: Int) async throws { try await command("deleteid \(id)") }
+    /// Moves the queue entry with this song id so it ends up at queue position `pos` (0-based).
+    func moveID(_ id: Int, to pos: Int) async throws { try await command("moveid \(id) \(pos)") }
+
+    // MARK: browsing by tag
+
+    private static func escapeExpr(_ s: String) -> String {
+        s.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
+    }
+
+    /// Builds an MPD filter expression, e.g. ((AlbumArtist == "X") AND (Album == "Y")).
+    /// Needs MPD 0.21 or newer.
+    static func expression(_ filters: [TagFilter]) -> String? {
+        guard !filters.isEmpty else { return nil }
+        let parts = filters.map { "(\($0.tag) == \"\(escapeExpr($0.value))\")" }
+        return parts.count == 1 ? parts[0] : "(" + parts.joined(separator: " AND ") + ")"
+    }
+
+    /// Distinct values of a tag (artist, album, genre, ...), optionally narrowed by filters.
+    func listValues(_ tag: String, filters: [TagFilter] = []) async throws -> [String] {
+        var cmd = "list \(tag)"
+        if let e = Self.expression(filters) { cmd += " " + Self.quote(e) }
+        let values = try await command(cmd, timeout: 30).map { $0.1 }.filter { !$0.isEmpty }
+        return Array(Set(values)).sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
+    }
+
+    /// Prefers the AlbumArtist tag (cleaner list); falls back to Artist if nothing is tagged.
+    func listArtists() async throws -> (tag: String, names: [String]) {
+        let albumArtists = try await listValues("albumartist")
+        if !albumArtists.isEmpty { return ("AlbumArtist", albumArtists) }
+        return ("Artist", try await listValues("artist"))
+    }
+
+    /// Songs matching all filters, ordered by disc and track number.
+    func songs(matching filters: [TagFilter]) async throws -> [MPDSong] {
+        guard let e = Self.expression(filters) else { return [] }
+        let pairs = try await command("find \(Self.quote(e))", timeout: 30)
+        let songs = Self.parseEntries(pairs).compactMap { entry -> MPDSong? in
+            if case .song(let s) = entry { return s } else { return nil }
+        }
+        // Inside one album: disc/track order. Across albums (artist, genre): album name first.
+        let singleAlbum = filters.contains { $0.tag == "Album" }
+        return songs.sorted {
+            if singleAlbum {
+                return ($0.disc, $0.track, $0.displayTitle) < ($1.disc, $1.track, $1.displayTitle)
+            }
+            return ($0.album ?? "", $0.disc, $0.track, $0.displayTitle)
+                 < ($1.album ?? "", $1.disc, $1.track, $1.displayTitle)
+        }
+    }
+
+    /// Adds every matching song to the queue in one command.
+    func addAll(matching filters: [TagFilter]) async throws {
+        guard let e = Self.expression(filters) else { return }
+        try await command("findadd \(Self.quote(e))", timeout: 30)
+    }
+
+    // MARK: queue operations (add / play next / replace)
+
+    /// Turns "something the user long-pressed" into an ordered list of song files.
+    func resolve(_ source: QueueSource) async throws -> [String] {
+        switch source {
+        case .files(let files):
+            return files
+        case .folder(let path):
+            let pairs = try await command("listall \(Self.quote(path))", timeout: 60)
+            return pairs.filter { $0.0 == "file" }.map { $0.1 }
+        case .filters(let filters):
+            return try await songs(matching: filters).map(\.file)
+        }
+    }
+
+    /// Sends commands in batches (one network round trip per batch instead of per song).
+    private func runList(_ lines: [String]) async throws {
+        let size = 250
+        var start = 0
+        while start < lines.count {
+            let part = lines[start..<min(start + size, lines.count)]
+            try await command("command_list_begin\n" + part.joined(separator: "\n") + "\ncommand_list_end",
+                              timeout: 60)
+            start += size
+        }
+    }
+
+    func enqueue(files: [String], mode: QueueMode) async throws {
+        guard !files.isEmpty else { return }
+        let appendLines = files.map { "add \(Self.quote($0))" }
+
+        switch mode {
+        case .append:
+            try await runList(appendLines)
+
+        case .playNext:
+            // Insert right after the current song using explicit positions, which works on
+            // every MPD version (relative "+0" positions need 0.23+).
+            guard let pos = try await status().songPos else {
+                try await runList(appendLines)          // nothing playing: same as append
+                return
+            }
+            let lines = files.enumerated().map { i, f in "addid \(Self.quote(f)) \(pos + 1 + i)" }
+            try await runList(lines)
+
+        case .replace:
+            try await command("clear")
+            try await runList(appendLines)
+            try await command("play")
+        }
+    }
 
     // MARK: parsing
 

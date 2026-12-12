@@ -1,5 +1,13 @@
 import Foundation
 import SwiftUI
+import UIKit
+
+@MainActor
+enum Haptics {
+    static func tap() { UIImpactFeedbackGenerator(style: .light).impactOccurred() }
+    static func success() { UINotificationFeedbackGenerator().notificationOccurred(.success) }
+    static func error() { UINotificationFeedbackGenerator().notificationOccurred(.error) }
+}
 
 /// Connection design
 /// - `client`      : command connection (play, add, status, ...)
@@ -18,6 +26,8 @@ final class PlayerModel: ObservableObject {
     @Published var elapsed: Double = 0          // interpolated; use this for UI
     @Published var connected = false
     @Published var errorMessage: String?
+    @Published var toast: String?               // short confirmation, e.g. "Added to queue"
+    @Published var flashes: [String: Bool] = [:]   // row id -> true (success) / false (failed); briefly highlighted
 
     let client = MPDClient()
     private let idleClient = MPDClient()
@@ -25,6 +35,8 @@ final class PlayerModel: ObservableObject {
 
     private var sessionTask: Task<Void, Never>?
     private var tickTask: Task<Void, Never>?
+    private var toastTask: Task<Void, Never>?
+    private var callMonitor: CallMonitor?
     private var syncedElapsed: Double = 0
     private var syncedAt = Date()
 
@@ -32,6 +44,7 @@ final class PlayerModel: ObservableObject {
 
     init() {
         nowPlaying.configureRemoteCommands(model: self)
+        callMonitor = CallMonitor(model: self)
         tickTask = Task { [weak self] in
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 500_000_000)
@@ -160,10 +173,81 @@ final class PlayerModel: ObservableObject {
     // MARK: actions
     // Actions just send the command. The resulting `idle` event refreshes the UI.
 
-    func perform(_ op: @escaping (MPDClient) async throws -> Void) {
+    /// Runs a command. On success: toast message, row flash (green) and a success haptic.
+    /// On failure: red row flash and an error haptic.
+    func perform(toast message: String? = nil, flash id: String? = nil,
+                 _ op: @escaping (MPDClient) async throws -> Void) {
         Task {
-            do { try await op(client) }
-            catch { errorMessage = error.localizedDescription }
+            do {
+                try await op(client)
+                if let message { showToast(message) }
+                if let id { flash(id, success: true) }
+                if message != nil || id != nil { Haptics.success() }
+            } catch {
+                errorMessage = error.localizedDescription
+                if let id { flash(id, success: false) }
+                if message != nil || id != nil { Haptics.error() }
+            }
+        }
+    }
+
+    /// Moves a queue entry. `insertionIndex` is where the row was dropped, counted in the list
+    /// as it looked before the move (SwiftUI's convention for drops and onMove).
+    func moveQueueItem(id: Int, toInsertionIndex insertionIndex: Int) {
+        guard let from = queue.firstIndex(where: { $0.queueID == id }) else { return }
+        let dest = from < insertionIndex ? insertionIndex - 1 : insertionIndex
+        guard dest != from, dest >= 0, dest < queue.count else { return }
+
+        let rowID = "q|\(queue[from].id)"
+        // Move on screen right away; the server's playlist update confirms it a moment later.
+        withAnimation(.easeInOut(duration: 0.2)) {
+            let song = queue.remove(at: from)
+            queue.insert(song, at: dest)
+        }
+        Task {
+            do {
+                try await client.moveID(id, to: dest)
+                flash(rowID, success: true)
+                Haptics.success()
+            } catch {
+                errorMessage = error.localizedDescription
+                Haptics.error()
+                try? await refresh(song: true, queue: true)   // put the list back to what the server has
+            }
+        }
+    }
+
+    /// Briefly highlights a list row.
+    func flash(_ id: String, success: Bool) {
+        withAnimation(.easeOut(duration: 0.15)) { flashes[id] = success }
+        Task {
+            try? await Task.sleep(nanoseconds: 900_000_000)
+            withAnimation(.easeOut(duration: 0.4)) { flashes[id] = nil }
+        }
+    }
+
+    /// Long-press actions: add to end, play next, or clear the queue and play.
+    func enqueue(_ source: QueueSource, as mode: QueueMode, name: String) {
+        let message: String
+        switch mode {
+        case .append:   message = "Added “\(name)”"
+        case .playNext: message = "“\(name)” plays next"
+        case .replace:  message = "Playing “\(name)”"
+        }
+        Haptics.tap()   // immediate feedback that the tap registered
+        perform(toast: message, flash: source.rowID) { c in
+            let files = try await c.resolve(source)
+            guard !files.isEmpty else { throw MPDError.server("Nothing to add") }
+            try await c.enqueue(files: files, mode: mode)
+        }
+    }
+
+    func showToast(_ text: String) {
+        toast = text
+        toastTask?.cancel()
+        toastTask = Task {
+            try? await Task.sleep(nanoseconds: 1_600_000_000)
+            if !Task.isCancelled { toast = nil }
         }
     }
 
