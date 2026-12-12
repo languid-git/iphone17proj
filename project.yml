@@ -23,6 +23,7 @@ targets:
         # CHANGE THIS to something unique, e.g. com.yourname.mpdclient
         PRODUCT_BUNDLE_IDENTIFIER: com.languid.mpdclient
         TARGETED_DEVICE_FAMILY: "1"     # iPhone only
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
     info:
       path: Config/Info.plist           # generated; not committed
       properties:
