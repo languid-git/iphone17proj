@@ -742,6 +742,38 @@ struct SettingsView: View {
                     }
                 }
 
+                if model.connected {
+                    Section {
+                        if model.outputs.isEmpty {
+                            Text("The server reported no outputs.").foregroundStyle(.secondary)
+                        }
+                        ForEach(model.outputs) { output in
+                            Toggle(isOn: Binding(
+                                get: { model.outputs.first { $0.id == output.id }?.enabled ?? false },
+                                set: { model.setOutput(output.id, enabled: $0) }
+                            )) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(output.name)
+                                    if !output.plugin.isEmpty {
+                                        Text(output.plugin).font(.caption).foregroundStyle(.secondary)
+                                    }
+                                }
+                            }
+                            .contextMenu {
+                                Button {
+                                    model.useOnlyOutput(output.id)
+                                } label: {
+                                    Label("Use only this output", systemImage: "speaker.wave.2")
+                                }
+                            }
+                        }
+                    } header: {
+                        Text("Audio outputs")
+                    } footer: {
+                        Text("Switch on the outputs MPD should play through. Several can be on at once. Long-press an output to use only that one.")
+                    }
+                }
+
                 Section {
                     Picker("Volume control", selection: $volumeMode) {
                         Text("Automatic").tag("auto")
@@ -765,6 +797,7 @@ struct SettingsView: View {
                 }
             }
             .navigationTitle("Settings")
+            .onAppear { model.reloadOutputs() }
             .sheet(item: $editorProfile) { p in
                 ServerEditor(profile: p)
                     .environmentObject(store)

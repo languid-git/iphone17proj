@@ -71,6 +71,13 @@ struct MPDSong: Identifiable, Hashable {
     }
 }
 
+struct MPDOutput: Identifiable, Hashable {
+    let id: Int
+    var name: String
+    var plugin: String
+    var enabled: Bool
+}
+
 enum QueueMode {
     case append      // add to the end of the queue
     case playNext    // insert right after the current song
@@ -319,6 +326,38 @@ actor MPDClient {
     func seek(to seconds: Double) async throws { try await command("seekcur \(seconds)") }
     func setVolume(_ v: Int) async throws { try await command("setvol \(max(0, min(100, v)))") }
     func setRandom(_ on: Bool) async throws { try await command("random \(on ? 1 : 0)") }
+
+    // MARK: audio outputs
+
+    func outputs() async throws -> [MPDOutput] {
+        let pairs = try await command("outputs")
+        var result: [MPDOutput] = []
+        var current: MPDOutput?
+        for (k, v) in pairs {
+            switch k {
+            case "outputid":
+                if let c = current { result.append(c) }
+                current = MPDOutput(id: Int(v) ?? -1, name: "", plugin: "", enabled: false)
+            case "outputname": current?.name = v
+            case "plugin": current?.plugin = v
+            case "outputenabled": current?.enabled = (v == "1")
+            default: break
+            }
+        }
+        if let c = current { result.append(c) }
+        return result
+    }
+
+    func setOutput(_ id: Int, enabled: Bool) async throws {
+        try await command("\(enabled ? "enableoutput" : "disableoutput") \(id)")
+    }
+
+    /// Turns one output on and every other one off (enable first so the sound never drops out).
+    func activateOnly(_ id: Int, among outputs: [MPDOutput]) async throws {
+        var lines = ["enableoutput \(id)"]
+        lines += outputs.filter { $0.id != id }.map { "disableoutput \($0.id)" }
+        try await runList(lines)
+    }
     func add(_ uri: String) async throws { try await command("add \(Self.quote(uri))") }
     func clearQueue() async throws { try await command("clear") }
     func deleteID(_ id: Int) async throws { try await command("deleteid \(id)") }

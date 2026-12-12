@@ -27,6 +27,7 @@ final class PlayerModel: ObservableObject {
     @Published var connected = false
     @Published var errorMessage: String?
     @Published var toast: String?               // short confirmation, e.g. "Added to queue"
+    @Published var outputs: [MPDOutput] = []      // audio outputs configured on the server
     @Published var flashes: [String: Bool] = [:]   // row id -> true (success) / false (failed); briefly highlighted
 
     let client = MPDClient()
@@ -40,7 +41,7 @@ final class PlayerModel: ObservableObject {
     private var syncedElapsed: Double = 0
     private var syncedAt = Date()
 
-    private static let watched = ["player", "mixer", "playlist", "options"]
+    private static let watched = ["player", "mixer", "playlist", "options", "output"]
 
     init() {
         nowPlaying.configureRemoteCommands(model: self)
@@ -71,6 +72,7 @@ final class PlayerModel: ObservableObject {
                     // Full snapshot first. Changes that happen after this are not lost:
                     // MPD remembers them and reports them on the next `idle`.
                     try await refresh(song: true, queue: true)
+                    try await refreshOutputs()
                     try await runSession()
                 } catch {
                     if Task.isCancelled || error is CancellationError { break }
@@ -102,6 +104,7 @@ final class PlayerModel: ObservableObject {
         status = MPDStatus()
         current = nil
         queue = []
+        outputs = []
         elapsed = 0
         nowPlaying.update(status: status, song: nil)
     }
@@ -135,6 +138,7 @@ final class PlayerModel: ObservableObject {
             let changed = try await idleClient.idle(Self.watched)
             let playlist = changed.contains("playlist")
             try await refresh(song: changed.contains("player") || playlist, queue: playlist)
+            if changed.contains("output") { try await refreshOutputs() }
         }
     }
 
@@ -213,6 +217,52 @@ final class PlayerModel: ObservableObject {
                 errorMessage = error.localizedDescription
                 Haptics.error()
                 try? await refresh(song: true, queue: true)   // put the list back to what the server has
+            }
+        }
+    }
+
+    // MARK: audio outputs
+
+    private func refreshOutputs() async throws {
+        let list = try await client.outputs()
+        try Task.checkCancellation()
+        outputs = list
+    }
+
+    func reloadOutputs() {
+        guard connected else { return }
+        Task { try? await refreshOutputs() }
+    }
+
+    func setOutput(_ id: Int, enabled: Bool) {
+        guard let i = outputs.firstIndex(where: { $0.id == id }) else { return }
+        let name = outputs[i].name
+        outputs[i].enabled = enabled                      // update the switch right away
+        Task {
+            do {
+                try await client.setOutput(id, enabled: enabled)
+                showToast(enabled ? "“\(name)” on" : "“\(name)” off")
+            } catch {
+                errorMessage = error.localizedDescription
+                Haptics.error()
+                try? await refreshOutputs()               // snap back to what the server has
+            }
+        }
+    }
+
+    /// Enables one output and disables all the others.
+    func useOnlyOutput(_ id: Int) {
+        guard let target = outputs.first(where: { $0.id == id }) else { return }
+        let all = outputs
+        for i in outputs.indices { outputs[i].enabled = (outputs[i].id == id) }
+        Task {
+            do {
+                try await client.activateOnly(id, among: all)
+                showToast("Playing only on “\(target.name)”")
+            } catch {
+                errorMessage = error.localizedDescription
+                Haptics.error()
+                try? await refreshOutputs()
             }
         }
     }
