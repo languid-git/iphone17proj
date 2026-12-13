@@ -93,22 +93,31 @@ struct NowPlayingView: View {
     @AppStorage("showAudioInfo") private var showAudioInfo = true
 
     private var stopped: Bool { model.status.state == "stop" }
+    @AppStorage("showLoopButton") private var showLoopButton = true
+    @AppStorage("showRandomButton") private var showRandomButton = true
 
     /// The cover from the server, or the music note when the song has none.
-    @ViewBuilder private var artworkView: some View {
+    @ViewBuilder private func artworkView(side: CGFloat) -> some View {
+        let corner = side * 0.067
         if let art = model.artwork {
             Image(uiImage: art)
                 .resizable()
                 .scaledToFill()
-                .frame(width: 240, height: 240)
-                .clipShape(RoundedRectangle(cornerRadius: 16))
+                .frame(width: side, height: side)
+                .clipShape(RoundedRectangle(cornerRadius: corner))
                 .shadow(color: .black.opacity(0.25), radius: 8, y: 4)
         } else {
             Image(systemName: "music.note")
-                .font(.system(size: 90))
-                .frame(width: 240, height: 240)
-                .background(.quaternary, in: RoundedRectangle(cornerRadius: 16))
+                .font(.system(size: side * 0.375))
+                .frame(width: side, height: side)
+                .background(.quaternary, in: RoundedRectangle(cornerRadius: corner))
         }
+    }
+
+    /// Cover size for this screen: about a third of its height, kept within sensible limits
+    /// (small iPhones up to the largest iPad).
+    private func artworkSide(for size: CGSize) -> CGFloat {
+        max(120, min(size.height * 0.34, min(size.width - 64, 380)))
     }
 
     @Environment(\.switchTab) private var switchTab
@@ -136,7 +145,7 @@ struct NowPlayingView: View {
     private func transportButton(_ symbol: String, label: String, enabled: Bool = true,
                                  action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            Image(systemName: symbol).frame(width: 46, height: 48)
+            Image(systemName: symbol).frame(maxWidth: 52, minHeight: 48)   // shrinks on narrow screens
         }
         .disabled(!enabled)
         .accessibilityLabel(label)
@@ -150,6 +159,23 @@ struct NowPlayingView: View {
         case "never": return false
         default: return model.status.volume != nil
         }
+    }
+
+    /// Off -> one song -> all -> off. Grey when off, filled colour when on.
+    private var loopButton: some View {
+        let mode = model.status.loopMode
+        return Button {
+            let next = mode.next
+            model.perform(toast: next.message) { try await $0.setLoop(next) }
+        } label: {
+            Image(systemName: mode == .one ? "repeat.1" : "repeat")
+                .font(.title3)
+                .frame(width: 44, height: 44)
+                .foregroundStyle(mode == .off ? Color.secondary : Color.white)
+                .background(mode == .off ? Color.clear : Color.accentColor, in: Circle())
+        }
+        .accessibilityLabel("Loop")
+        .accessibilityValue(mode.spokenName)
     }
 
     private var randomButton: some View {
@@ -173,14 +199,25 @@ struct NowPlayingView: View {
     }
 
     var body: some View {
-        VStack(spacing: 24) {
+        GeometryReader { geo in
+            ScrollView {
+                content(in: geo.size)
+                    .frame(maxWidth: 560)                                    // readable width on iPad
+                    .frame(maxWidth: .infinity, minHeight: geo.size.height)  // fills the screen, centred
+            }
+            .scrollBounceBehavior(.basedOnSize)   // scrolls only when the screen is too short
+        }
+    }
+
+    private func content(in size: CGSize) -> some View {
+        VStack(spacing: size.height < 640 ? 12 : 20) {
             HStack {
                 ServerMenu()
                 Spacer(minLength: 12)
                 OutputMenu()
             }
             swipeZone
-            artworkView
+            artworkView(side: artworkSide(for: size))
                 .contentShape(Rectangle())
                 .onHorizontalSwipe(left: { switchTab(.queue) })
 
@@ -241,8 +278,14 @@ struct NowPlayingView: View {
                 }
             }
             .font(.title)
+            .frame(maxWidth: 360)
 
-            randomButton
+            if showLoopButton || showRandomButton {
+                HStack(spacing: 28) {
+                    if showLoopButton { loopButton }          // left of random
+                    if showRandomButton { randomButton }
+                }
+            }
 
             if showVolume {
                 HStack {
@@ -386,6 +429,13 @@ struct QueueView: View {
                             }
                         }
                         .rowFlash("q|\(song.id)")
+                    }
+                    // Reordering. Without this, the list never opens a gap for the dragged row and
+                    // the drop is rejected (the row snaps back). The drag itself still starts only
+                    // from the queue number.
+                    .onMove { from, to in
+                        guard let i = from.first, let id = model.queue[i].queueID else { return }
+                        model.moveQueueItem(id: id, toInsertionIndex: to)
                     }
                     // Drop target for rows dragged by their number
                     .dropDestination(for: QueueDragItem.self) { items, index in
@@ -1222,6 +1272,8 @@ struct SettingsView: View {
     @AppStorage("pauseOnCall") private var pauseOnCall = true
     @AppStorage("resumeAfterCall") private var resumeAfterCall = true
     @AppStorage("showAlbumArt") private var showAlbumArt = true
+    @AppStorage("showLoopButton") private var showLoopButton = true
+    @AppStorage("showRandomButton") private var showRandomButton = true
     @AppStorage("cacheAlbumArt") private var cacheAlbumArt = true
     @AppStorage("showAudioInfo") private var showAudioInfo = true
     @AppStorage("volumeControlMode") private var volumeMode = "auto"
@@ -1301,10 +1353,20 @@ struct SettingsView: View {
                         Text("Always hide").tag("never")
                     }
                     Toggle("Show file type, format and bitrate", isOn: $showAudioInfo)
+                    Toggle("Show loop button", isOn: $showLoopButton)
+                    Toggle("Show random button", isOn: $showRandomButton)
                 } header: {
                     Text("Playing screen")
                 } footer: {
                     Text("Automatic hides the volume slider when the server reports no volume control, for example when the output's volume is handled by your DAC or amplifier. The bitrate shown is the server's reading at the last update, so it can vary during a track.")
+                }
+
+                Section {
+                    AppIconPicker()
+                } header: {
+                    Text("App icon")
+                } footer: {
+                    Text("iOS shows a short confirmation when the icon changes.")
                 }
 
                 Section {
@@ -1370,6 +1432,75 @@ struct SettingsView: View {
         store.delete(at: offsets)
         if store.selectedID != before {          // the active server was removed
             if let s = store.selected { model.connect(to: s) } else { model.disconnect() }
+        }
+    }
+}
+
+// MARK: - App icon picker
+
+struct AppIconPicker: View {
+    /// name == nil is the icon the app ships with; the others are alternates from the asset catalog.
+    private let options: [(name: String?, title: String, preview: String)] = [
+        (nil, "Psychedelic", "IconPreviewTrippy"),
+        ("AppIconMinimal", "Minimal", "IconPreviewMinimal")
+    ]
+
+    @State private var current: String? = UIApplication.shared.alternateIconName
+    @State private var errorText: String?
+
+    var body: some View {
+        VStack(spacing: 10) {
+            HStack(spacing: 32) {
+                ForEach(options, id: \.title) { option in
+                    let selected = current == option.name
+                    Button {
+                        choose(option.name)
+                    } label: {
+                        VStack(spacing: 8) {
+                            Image(option.preview)
+                                .resizable()
+                                .frame(width: 76, height: 76)
+                                .clipShape(RoundedRectangle(cornerRadius: 17, style: .continuous))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 17, style: .continuous)
+                                        .stroke(selected ? Color.accentColor : Color.secondary.opacity(0.3),
+                                                lineWidth: selected ? 3 : 1)
+                                )
+                            Text(option.title)
+                                .font(.footnote.weight(selected ? .semibold : .regular))
+                                .foregroundStyle(selected ? Color.accentColor : Color.secondary)
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("\(option.title) icon")
+                    .accessibilityAddTraits(selected ? .isSelected : [])
+                }
+            }
+            .frame(maxWidth: .infinity)
+
+            if let errorText {
+                Text(errorText).font(.footnote).foregroundStyle(.red)
+            }
+        }
+        .padding(.vertical, 6)
+        .onAppear { current = UIApplication.shared.alternateIconName }
+    }
+
+    private func choose(_ name: String?) {
+        guard name != current else { return }
+        guard UIApplication.shared.supportsAlternateIcons else {
+            errorText = "This device doesn\u{2019}t support changing the app icon."
+            return
+        }
+        Task { @MainActor in
+            do {
+                try await UIApplication.shared.setAlternateIconName(name)
+                current = name
+                errorText = nil
+            } catch {
+                errorText = error.localizedDescription
+            }
         }
     }
 }

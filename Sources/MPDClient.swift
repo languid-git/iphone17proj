@@ -7,6 +7,8 @@ struct MPDStatus {
     var state = "stop"          // play, pause, stop
     var volume: Int?           // nil when the server has no volume control (mixer_type "none")
     var random = false
+    var repeatOn = false
+    var single = "0"          // "0", "1" or "oneshot"
     var bitrate: Int?          // kbps as reported by the server (nil / 0 = unknown)
     var audio: String?         // "samplerate:bits:channels", e.g. "96000:24:2"
     var elapsed: Double = 0
@@ -27,6 +29,8 @@ struct MPDStatus {
                 let n = Int(v) ?? -1
                 volume = n >= 0 ? n : nil
             case "random": random = (v == "1")
+            case "repeat": repeatOn = (v == "1")
+            case "single": single = v
             case "bitrate": bitrate = Int(v)
             case "audio": audio = v
             case "elapsed": elapsed = Double(v) ?? 0
@@ -86,6 +90,38 @@ enum PlaylistSaveMode {
     case replace     // overwrite an existing playlist with the queue
 }
 
+/// Loop setting shown on the Playing tab. MPD stores it as two flags: "repeat" and "single".
+enum LoopMode {
+    case off      // repeat 0, single 0
+    case one      // repeat 1, single 1  (the current song plays again and again)
+    case all      // repeat 1, single 0  (the whole queue starts over when it ends)
+
+    /// Tapping the button steps through: off -> one song -> all -> off
+    var next: LoopMode {
+        switch self {
+        case .off: return .one
+        case .one: return .all
+        case .all: return .off
+        }
+    }
+
+    var message: String {
+        switch self {
+        case .off: return "Loop off"
+        case .one: return "Looping this song"
+        case .all: return "Looping all songs"
+        }
+    }
+
+    var spokenName: String {
+        switch self {
+        case .off: return "Off"
+        case .one: return "One song"
+        case .all: return "All songs"
+        }
+    }
+}
+
 struct MPDOutput: Identifiable, Hashable {
     let id: Int
     var name: String
@@ -139,6 +175,11 @@ enum LibraryEntry: Identifiable {
 }
 
 extension MPDStatus {
+    var loopMode: LoopMode {
+        guard repeatOn else { return .off }
+        return single == "1" ? .one : .all
+    }
+
     /// Playback format as text, e.g. "96 kHz / 24-bit", "44.1 kHz / 32-bit float", "DSD64".
     /// This is the format MPD is sending to the output (after any conversion MPD does).
     var audioFormat: String? {
@@ -450,6 +491,15 @@ actor MPDClient {
     func setVolume(_ v: Int) async throws { try await command("setvol \(max(0, min(100, v)))") }
     func setRandom(_ on: Bool) async throws { try await command("random \(on ? 1 : 0)") }
     func stop() async throws { try await command("stop") }
+
+    /// Applies a loop mode by setting MPD's "repeat" and "single" together.
+    func setLoop(_ mode: LoopMode) async throws {
+        switch mode {
+        case .off: try await runList(["repeat 0", "single 0"])
+        case .all: try await runList(["repeat 1", "single 0"])
+        case .one: try await runList(["repeat 1", "single 1"])
+        }
+    }
 
     // MARK: stored playlists
 

@@ -44,6 +44,7 @@ final class PlayerModel: ObservableObject {
     private var sessionTask: Task<Void, Never>?
     private var tickTask: Task<Void, Never>?
     private var toastTask: Task<Void, Never>?
+    private var lastMove: (id: Int, at: Date)?    // guards against one drop being handled twice
     private var callMonitor: CallMonitor?
     private let artService = ArtService()
     private var artTask: Task<Void, Never>?
@@ -55,6 +56,12 @@ final class PlayerModel: ObservableObject {
     private static let watched = ["player", "mixer", "playlist", "options", "output"]
 
     init() {
+        let defaults = UserDefaults.standard
+        if let old = defaults.object(forKey: "showLoopRandom") as? Bool {     // earlier single setting
+            if defaults.object(forKey: "showLoopButton") == nil { defaults.set(old, forKey: "showLoopButton") }
+            if defaults.object(forKey: "showRandomButton") == nil { defaults.set(old, forKey: "showRandomButton") }
+            defaults.removeObject(forKey: "showLoopRandom")
+        }
         UserDefaults.standard.register(defaults: ["showAlbumArt": true, "cacheAlbumArt": true])
         nowPlaying.configureRemoteCommands(model: self)
         callMonitor = CallMonitor(model: self)
@@ -221,6 +228,10 @@ final class PlayerModel: ObservableObject {
         guard let from = queue.firstIndex(where: { $0.queueID == id }) else { return }
         let dest = from < insertionIndex ? insertionIndex - 1 : insertionIndex
         guard dest != from, dest >= 0, dest < queue.count else { return }
+
+        // A single drop can reach both the list's move handler and the drop handler; only act once.
+        if let last = lastMove, last.id == id, Date().timeIntervalSince(last.at) < 0.5 { return }
+        lastMove = (id, Date())
 
         let rowID = "q|\(queue[from].id)"
         // Move on screen right away; the server's playlist update confirms it a moment later.
