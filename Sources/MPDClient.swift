@@ -80,6 +80,12 @@ struct MPDSong: Identifiable, Hashable {
     }
 }
 
+enum PlaylistSaveMode {
+    case new         // create a playlist that doesn't exist yet
+    case append      // add the queue to the end of an existing playlist
+    case replace     // overwrite an existing playlist with the queue
+}
+
 struct MPDOutput: Identifiable, Hashable {
     let id: Int
     var name: String
@@ -316,6 +322,88 @@ actor MPDClient {
         }
     }
 
+    // MARK: binary responses (album art)
+
+    /// Like `command`, but also returns the raw bytes of a binary reply.
+    /// MPD answers "binary: N", then N raw bytes, then a newline, then "OK".
+    func commandWithBinary(_ cmd: String, timeout: Double? = 20) async throws
+        -> (pairs: [(String, String)], binary: Data?) {
+        await acquire()
+        defer { release() }
+        timedOut = false
+
+        let watchdog: Task<Void, Never>? = timeout.map { secs in
+            Task { [weak self] in
+                try? await Task.sleep(nanoseconds: UInt64(secs * 1_000_000_000))
+                if !Task.isCancelled { await self?.timeoutFired() }
+            }
+        }
+        defer { watchdog?.cancel() }
+
+        do {
+            try await send(cmd)
+            var pairs: [(String, String)] = []
+            var binary: Data?
+            while true {
+                let line = try await readLine()
+                if line == "OK" { return (pairs, binary) }
+                if line.hasPrefix("ACK") { throw MPDError.server(line) }
+                guard let r = line.range(of: ": ") else { continue }
+                let key = String(line[..<r.lowerBound])
+                let value = String(line[r.upperBound...])
+                if key == "binary", let count = Int(value) {
+                    binary = try await readBytes(count)
+                    _ = try await readLine()              // the newline after the raw bytes
+                } else {
+                    pairs.append((key, value))
+                }
+            }
+        } catch {
+            if timedOut { throw MPDError.timeout }
+            throw error
+        }
+    }
+
+    private func readBytes(_ count: Int) async throws -> Data {
+        while buffer.count < count { try await receive() }
+        let start = buffer.startIndex
+        let chunk = buffer.subdata(in: start..<(start + count))
+        buffer.removeSubrange(start..<(start + count))
+        return chunk
+    }
+
+    /// Downloads a whole image piece by piece with "albumart" or "readpicture".
+    private func fetchImage(_ verb: String, uri: String) async throws -> Data? {
+        var data = Data()
+        var total: Int?
+        while true {
+            let reply = try await commandWithBinary("\(verb) \(Self.quote(uri)) \(data.count)")
+            if total == nil, let size = reply.pairs.first(where: { $0.0 == "size" })?.1 { total = Int(size) }
+            // "readpicture" answers with a bare OK when the file has no picture
+            guard let chunk = reply.binary, !chunk.isEmpty else { return data.isEmpty ? nil : data }
+            data.append(chunk)
+            if let total, data.count >= total { return data }
+            if data.count > 25_000_000 { return nil }      // sanity limit
+        }
+    }
+
+    /// Cover file in the song's folder. MPD only looks for cover.png / cover.jpg / cover.tiff / cover.bmp.
+    func albumArt(_ uri: String) async throws -> Data? {
+        do { return try await fetchImage("albumart", uri: uri) }
+        catch MPDError.server { return nil }                // no cover file for this song
+    }
+
+    /// Picture embedded in the audio file's tags (MPD 0.22+).
+    func embeddedArt(_ uri: String) async throws -> Data? {
+        do { return try await fetchImage("readpicture", uri: uri) }
+        catch MPDError.server { return nil }
+    }
+
+    /// Lets MPD send bigger pieces per reply (default 8 KB). Ignored if the server doesn't support it.
+    func setBinaryLimit(_ bytes: Int) async {
+        _ = try? await command("binarylimit \(bytes)")
+    }
+
     /// Blocks until one of the given subsystems changes, then returns the names that changed
     /// (e.g. ["player"], ["mixer", "playlist"]). Use on a dedicated connection: while idling,
     /// no other command can be sent on it.
@@ -376,6 +464,20 @@ actor MPDClient {
         let pairs = try await command("listplaylistinfo \(Self.quote(name))", timeout: 30)
         return Self.parseEntries(pairs).compactMap { entry -> MPDSong? in
             if case .song(let s) = entry { return s } else { return nil }
+        }
+    }
+
+    /// Saves the current queue as a stored playlist.
+    func saveQueue(as name: String, mode: PlaylistSaveMode) async throws {
+        let q = Self.quote(name)
+        switch mode {
+        case .new:
+            try await command("save \(q)")                      // fails if the name is taken
+        case .append:
+            let files = try await queue().map(\.file)
+            try await runList(files.map { "playlistadd \(q) \(Self.quote($0))" })
+        case .replace:
+            try await command("command_list_begin\nrm \(q)\nsave \(q)\ncommand_list_end")
         }
     }
 
@@ -521,6 +623,28 @@ actor MPDClient {
             try await runList(appendLines)
             try await command("play")
         }
+    }
+
+    // MARK: sorting
+
+    /// Rearranges the queue to match `ids` (song ids in the wanted order) with the fewest
+    /// `moveid` commands. The playing song keeps playing. Songs that aren't listed keep
+    /// their relative order at the end.
+    func reorderQueue(to ids: [Int]) async throws {
+        let serverOrder = try await queue().compactMap(\.queueID)
+        let present = Set(serverOrder)
+        let wanted = Set(ids)
+        let target = ids.filter { present.contains($0) } + serverOrder.filter { !wanted.contains($0) }
+
+        var current = serverOrder
+        var lines: [String] = []
+        for (i, id) in target.enumerated() where i < current.count && current[i] != id {
+            guard let j = current.firstIndex(of: id) else { continue }
+            current.remove(at: j)
+            current.insert(id, at: i)
+            lines.append("moveid \(id) \(i)")
+        }
+        try await runList(lines)
     }
 
     // MARK: parsing

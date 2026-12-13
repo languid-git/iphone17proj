@@ -2,6 +2,12 @@ import Foundation
 import SwiftUI
 import UIKit
 
+enum QueueSortKey {
+    case artist, title
+
+    var label: String { self == .artist ? "artist" : "song title" }
+}
+
 @MainActor
 enum Haptics {
     static func tap() { UIImpactFeedbackGenerator(style: .light).impactOccurred() }
@@ -27,6 +33,7 @@ final class PlayerModel: ObservableObject {
     @Published var connected = false
     @Published var errorMessage: String?
     @Published var toast: String?               // short confirmation, e.g. "Added to queue"
+    @Published var artwork: UIImage?              // cover for the current song, if the server has one
     @Published var outputs: [MPDOutput] = []      // audio outputs configured on the server
     @Published var flashes: [String: Bool] = [:]   // row id -> true (success) / false (failed); briefly highlighted
 
@@ -38,12 +45,17 @@ final class PlayerModel: ObservableObject {
     private var tickTask: Task<Void, Never>?
     private var toastTask: Task<Void, Never>?
     private var callMonitor: CallMonitor?
+    private let artService = ArtService()
+    private var artTask: Task<Void, Never>?
+    private var artFile: String?                  // the song the current artwork belongs to
+    private var connectionKey = ""                // "host:port", part of every cache key
     private var syncedElapsed: Double = 0
     private var syncedAt = Date()
 
     private static let watched = ["player", "mixer", "playlist", "options", "output"]
 
     init() {
+        UserDefaults.standard.register(defaults: ["showAlbumArt": true, "cacheAlbumArt": true])
         nowPlaying.configureRemoteCommands(model: self)
         callMonitor = CallMonitor(model: self)
         tickTask = Task { [weak self] in
@@ -60,6 +72,9 @@ final class PlayerModel: ObservableObject {
     func connect(host: String, port: Int, password: String) {
         sessionTask?.cancel()
         resetState()
+        connectionKey = "\(host):\(port)"
+        let art = artService
+        Task { await art.configure(host: host, port: UInt16(clamping: port), password: password) }
         sessionTask = Task {
             while !Task.isCancelled {
                 do {
@@ -92,6 +107,7 @@ final class PlayerModel: ObservableObject {
         Task {
             await idleClient.disconnect()
             await client.disconnect()
+            await artService.disconnect()
         }
         resetState()
         nowPlaying.stop()
@@ -99,6 +115,9 @@ final class PlayerModel: ObservableObject {
 
     /// Clears everything that belongs to the previous server.
     private func resetState() {
+        artTask?.cancel()
+        artFile = nil
+        artwork = nil
         errorMessage = nil
         connected = false
         status = MPDStatus()
@@ -161,6 +180,7 @@ final class PlayerModel: ObservableObject {
         status = newStatus
         current = newSong
         queue = newQueue
+        updateArtwork()
         elapsed = status.elapsed
         syncedElapsed = status.elapsed
         syncedAt = Date()
@@ -197,7 +217,7 @@ final class PlayerModel: ObservableObject {
 
     /// Moves a queue entry. `insertionIndex` is where the row was dropped, counted in the list
     /// as it looked before the move (SwiftUI's convention for drops and onMove).
-    func moveQueueItem(id: Int, toInsertionIndex insertionIndex: Int) {
+    func moveQueueItem(id: Int, toInsertionIndex insertionIndex: Int, toast message: String? = nil) {
         guard let from = queue.firstIndex(where: { $0.queueID == id }) else { return }
         let dest = from < insertionIndex ? insertionIndex - 1 : insertionIndex
         guard dest != from, dest >= 0, dest < queue.count else { return }
@@ -212,12 +232,87 @@ final class PlayerModel: ObservableObject {
             do {
                 try await client.moveID(id, to: dest)
                 flash(rowID, success: true)
+                if let message { showToast(message) }
                 Haptics.success()
             } catch {
                 errorMessage = error.localizedDescription
                 Haptics.error()
                 try? await refresh(song: true, queue: true)   // put the list back to what the server has
             }
+        }
+    }
+
+    // MARK: album art
+
+    private var artworkEnabled: Bool { UserDefaults.standard.bool(forKey: "showAlbumArt") }
+    private var cachingEnabled: Bool { UserDefaults.standard.bool(forKey: "cacheAlbumArt") }
+
+    private func artKey(_ kind: String, _ path: String) -> String { "\(connectionKey)|\(kind)|\(path)" }
+
+    /// Called whenever the status refreshes. Does nothing unless the song changed.
+    private func updateArtwork() {
+        guard artworkEnabled else {
+            artTask?.cancel()
+            artFile = nil
+            if artwork != nil { artwork = nil }
+            return
+        }
+        let file = current?.file
+        guard file != artFile else { return }
+        artFile = file
+        artTask?.cancel()
+        guard let file else { artwork = nil; return }
+
+        // Folder art is shared by every song in that folder; embedded art belongs to one file.
+        let folder = (file as NSString).deletingLastPathComponent
+        let dirKey: String? = folder.isEmpty ? nil : artKey("dir", folder)
+        let fileKey = artKey("file", file)
+        let caching = cachingEnabled
+
+        if caching {
+            let cache = ArtCache.shared
+            if let hit = dirKey.flatMap({ cache.memoryImage($0) }) ?? cache.memoryImage(fileKey) {
+                artwork = hit
+                return
+            }
+        }
+        artwork = nil
+        artTask = Task { [weak self] in
+            await self?.loadArtwork(file: file, dirKey: dirKey, fileKey: fileKey, caching: caching)
+        }
+    }
+
+    private func loadArtwork(file: String, dirKey: String?, fileKey: String, caching: Bool) async {
+        let cache = ArtCache.shared
+        if caching {
+            if let key = dirKey, let image = await cache.diskImage(key) { showArtwork(image, for: file); return }
+            if let image = await cache.diskImage(fileKey) { showArtwork(image, for: file); return }
+        }
+        guard let found = await artService.fetch(uri: file), !Task.isCancelled else { return }
+        let raw = found.data
+        let decoded = await Task.detached(priority: .userInitiated) { ArtCache.decode(raw) }.value
+        guard let decoded, !Task.isCancelled else { return }
+        if caching {
+            let key = (found.source == .folder ? dirKey : nil) ?? fileKey
+            cache.store(decoded.image, data: decoded.data, key: key)
+        }
+        showArtwork(decoded.image, for: file)
+    }
+
+    private func showArtwork(_ image: UIImage, for file: String) {
+        if artFile == file { artwork = image }
+    }
+
+    /// Called when "Show album art" is switched on or off in Settings.
+    func reloadArtwork() {
+        artTask?.cancel()
+        artFile = nil
+        if artworkEnabled {
+            updateArtwork()
+        } else {
+            artwork = nil
+            let art = artService
+            Task { await art.disconnect() }
         }
     }
 
@@ -265,6 +360,80 @@ final class PlayerModel: ObservableObject {
                 try? await refreshOutputs()
             }
         }
+    }
+
+    // MARK: queue editing
+
+    /// Moves a song that is already in the queue to right after the current song.
+    func playNextInQueue(_ song: MPDSong) {
+        guard let id = song.queueID, let from = queue.firstIndex(where: { $0.queueID == id }) else { return }
+        if id == status.songID { showToast("That song is playing now"); return }
+        let current = queue.firstIndex { $0.queueID == status.songID }
+        let insertion = (current ?? -1) + 1               // just after the current song, or the top
+        if from == insertion { showToast("Already plays next"); return }
+        moveQueueItem(id: id, toInsertionIndex: insertion, toast: "“\(song.displayTitle)” plays next")
+    }
+
+    func removeFromQueue(_ song: MPDSong) {
+        guard let id = song.queueID else { return }
+        perform(toast: "Removed “\(song.displayTitle)”") { try await $0.deleteID(id) }
+    }
+
+    /// Re-sorts the whole queue. The song that is playing keeps playing.
+    func sortQueue(by key: QueueSortKey) {
+        let original = queue
+        guard original.count > 1 else { return }
+
+        let sorted = original.enumerated().sorted { l, r in
+            let c = Self.sortOrder(l.element, r.element, by: key)
+            return c == .orderedSame ? l.offset < r.offset : c == .orderedAscending
+        }.map(\.element)
+
+        let ids = sorted.compactMap(\.queueID)
+        if ids == original.compactMap(\.queueID) { showToast("Already sorted by \(key.label)"); return }
+
+        withAnimation(.easeInOut(duration: 0.25)) { queue = sorted }   // show it right away
+        Haptics.tap()
+        Task {
+            do {
+                try await client.reorderQueue(to: ids)
+                showToast("Sorted by \(key.label)")
+                Haptics.success()
+            } catch {
+                errorMessage = error.localizedDescription
+                Haptics.error()
+                try? await refresh(song: true, queue: true)       // show what the server really has
+            }
+        }
+    }
+
+    private static func compare(_ a: String?, _ b: String?) -> ComparisonResult {
+        switch (a, b) {
+        case (nil, nil): return .orderedSame
+        case (nil, _): return .orderedDescending               // songs with no tag go last
+        case (_, nil): return .orderedAscending
+        case let (x?, y?): return x.localizedCaseInsensitiveCompare(y)
+        }
+    }
+
+    private static func compare(_ a: Int, _ b: Int) -> ComparisonResult {
+        a < b ? .orderedAscending : (a > b ? .orderedDescending : .orderedSame)
+    }
+
+    private static func sortOrder(_ a: MPDSong, _ b: MPDSong, by key: QueueSortKey) -> ComparisonResult {
+        let steps: [() -> ComparisonResult]
+        switch key {
+        case .artist:   // artist, then song title within each artist. Nothing further.
+            steps = [{ compare(a.artist, b.artist) }, { compare(a.displayTitle, b.displayTitle) }]
+        case .title:
+            steps = [{ compare(a.displayTitle, b.displayTitle) }, { compare(a.artist, b.artist) },
+                     { compare(a.album, b.album) }]
+        }
+        for step in steps {
+            let result = step()
+            if result != .orderedSame { return result }
+        }
+        return .orderedSame
     }
 
     /// Briefly highlights a list row.

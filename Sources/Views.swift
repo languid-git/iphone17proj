@@ -5,6 +5,32 @@ import UniformTypeIdentifiers
 
 enum AppTab: Hashable { case playing, queue, library, search, settings }
 
+/// Lets a screen ask the tab bar to switch tabs (used by the swipe gestures).
+private struct SwitchTabKey: EnvironmentKey {
+    static let defaultValue: (AppTab) -> Void = { _ in }
+}
+
+extension EnvironmentValues {
+    var switchTab: (AppTab) -> Void {
+        get { self[SwitchTabKey.self] }
+        set { self[SwitchTabKey.self] = newValue }
+    }
+}
+
+extension View {
+    /// Fires only for clearly horizontal swipes, so vertical scrolling is never mistaken for one.
+    func onHorizontalSwipe(left: (() -> Void)? = nil, right: (() -> Void)? = nil) -> some View {
+        simultaneousGesture(
+            DragGesture(minimumDistance: 25).onEnded { value in
+                let dx = value.translation.width
+                let dy = value.translation.height
+                guard abs(dx) > 70, abs(dx) > abs(dy) * 2 else { return }
+                if dx < 0 { left?() } else { right?() }
+            }
+        )
+    }
+}
+
 struct ContentView: View {
     @State private var tab: AppTab = .playing
 
@@ -26,6 +52,7 @@ struct ContentView: View {
                 .tabItem { Label("Settings", systemImage: "gear") }
                 .tag(AppTab.settings)
         }
+        .environment(\.switchTab, { target in tab = target })
         .overlay(alignment: .bottom) { ToastOverlay() }
     }
 }
@@ -67,6 +94,34 @@ struct NowPlayingView: View {
 
     private var stopped: Bool { model.status.state == "stop" }
 
+    /// The cover from the server, or the music note when the song has none.
+    @ViewBuilder private var artworkView: some View {
+        if let art = model.artwork {
+            Image(uiImage: art)
+                .resizable()
+                .scaledToFill()
+                .frame(width: 240, height: 240)
+                .clipShape(RoundedRectangle(cornerRadius: 16))
+                .shadow(color: .black.opacity(0.25), radius: 8, y: 4)
+        } else {
+            Image(systemName: "music.note")
+                .font(.system(size: 90))
+                .frame(width: 240, height: 240)
+                .background(.quaternary, in: RoundedRectangle(cornerRadius: 16))
+        }
+    }
+
+    @Environment(\.switchTab) private var switchTab
+
+    /// Flexible empty space that also responds to swipes. The sliders are deliberately not
+    /// part of the swipe area, so dragging them never changes tabs.
+    private var swipeZone: some View {
+        Color.clear
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .contentShape(Rectangle())
+            .onHorizontalSwipe(left: { switchTab(.queue) })
+    }
+
     /// e.g. "FLAC · 96 kHz / 24-bit · 2304 kbps". Built as a String so numbers never get locale grouping.
     private var audioInfo: String? {
         guard let file = model.current?.file else { return nil }
@@ -81,7 +136,7 @@ struct NowPlayingView: View {
     private func transportButton(_ symbol: String, label: String, enabled: Bool = true,
                                  action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            Image(systemName: symbol).frame(width: 38, height: 44)
+            Image(systemName: symbol).frame(width: 46, height: 48)
         }
         .disabled(!enabled)
         .accessibilityLabel(label)
@@ -124,11 +179,10 @@ struct NowPlayingView: View {
                 Spacer(minLength: 12)
                 OutputMenu()
             }
-            Spacer()
-            Image(systemName: "music.note")
-                .font(.system(size: 90))
-                .frame(width: 240, height: 240)
-                .background(.quaternary, in: RoundedRectangle(cornerRadius: 16))
+            swipeZone
+            artworkView
+                .contentShape(Rectangle())
+                .onHorizontalSwipe(left: { switchTab(.queue) })
 
             VStack(spacing: 4) {
                 Text(model.current?.displayTitle ?? "Nothing playing").font(.title2.bold())
@@ -136,6 +190,8 @@ struct NowPlayingView: View {
                 Text(model.current?.album ?? "").font(.subheadline).foregroundStyle(.secondary)
             }
             .multilineTextAlignment(.center)
+            .contentShape(Rectangle())
+            .onHorizontalSwipe(left: { switchTab(.queue) })
 
             // Seek slider
             VStack(spacing: 2) {
@@ -163,7 +219,7 @@ struct NowPlayingView: View {
             }
             .padding(.horizontal)
 
-            HStack(spacing: 10) {
+            HStack(spacing: 6) {
                 transportButton("gobackward.10", label: "Back 10 seconds", enabled: !stopped) {
                     model.skip(by: -10)
                 }
@@ -173,11 +229,10 @@ struct NowPlayingView: View {
                 transportButton("stop.fill", label: "Stop", enabled: !stopped) {
                     model.perform { try await $0.stop() }
                 }
-                Button { model.togglePlayPause() } label: {
-                    Image(systemName: model.status.isPlaying ? "pause.circle.fill" : "play.circle.fill")
-                        .font(.system(size: 64))
+                transportButton(model.status.isPlaying ? "pause.fill" : "play.fill",
+                                label: model.status.isPlaying ? "Pause" : "Play") {
+                    model.togglePlayPause()
                 }
-                .accessibilityLabel(model.status.isPlaying ? "Pause" : "Play")
                 transportButton("forward.fill", label: "Next track") {
                     model.perform { try await $0.next() }
                 }
@@ -185,7 +240,7 @@ struct NowPlayingView: View {
                     model.skip(by: 10)
                 }
             }
-            .font(.title2)
+            .font(.title)
 
             randomButton
 
@@ -209,7 +264,7 @@ struct NowPlayingView: View {
             } else if !model.connected {
                 Text("Not connected. Check Settings.").font(.footnote).foregroundStyle(.secondary)
             }
-            Spacer()
+            swipeZone
         }
         .padding()
         .onAppear {
@@ -238,20 +293,34 @@ struct QueueDragItem: Codable, Transferable {
 
 struct QueueView: View {
     @EnvironmentObject var model: PlayerModel
-
     @State private var confirmClear = false
+    @State private var showSaveSheet = false
+    @Environment(\.switchTab) private var switchTab
 
     private var clearMessage: String {            // String, so no locale grouping of the count
         model.queue.count == 1 ? "This removes the song from the queue."
                                : "This removes all \(model.queue.count) songs from the queue."
     }
 
-    private var queueTitle: String { "Queue (\(model.queue.count))" }   // String: no locale grouping
+    /// "Queue (2:34:10)": the total running time of everything in the queue.
+    private var queueTitle: String {
+        guard !model.queue.isEmpty else { return "Queue" }
+        let total = Int(model.queue.reduce(0) { $0 + $1.duration })
+        let h = total / 3600, m = (total % 3600) / 60, s = total % 60
+        let text = h > 0 ? String(format: "%d:%02d:%02d", h, m, s) : String(format: "%d:%02d", m, s)
+        return "Queue (\(text))"
+    }
 
     /// Row id of the song MPD is playing (or paused on), if it's in the queue.
     private var currentRowID: String? {
         guard let songID = model.status.songID else { return nil }
         return model.queue.first { $0.queueID == songID }?.id
+    }
+
+    private func dragPreview(_ song: MPDSong, _ index: Int) -> some View {
+        Text(verbatim: "\(index + 1)  \(song.displayTitle)")
+            .padding(.horizontal, 12).padding(.vertical, 8)
+            .background(.thinMaterial, in: RoundedRectangle(cornerRadius: 10))
     }
 
     var body: some View {
@@ -260,41 +329,71 @@ struct QueueView: View {
                 List {
                     ForEach(Array(model.queue.enumerated()), id: \.element.id) { index, song in
                         let isCurrent = song.queueID == model.status.songID
-                        Button {
-                            if let id = song.queueID { model.perform(flash: "q|\(song.id)") { try await $0.playID(id) } }
-                        } label: {
-                            HStack(spacing: 12) {
-                                Text(verbatim: "\(index + 1)")
-                                    .font(.callout.monospacedDigit())
-                                    .foregroundStyle(.secondary)
-                                    .frame(width: 40, alignment: .trailing)
-                                VStack(alignment: .leading) {
-                                    Text(song.displayTitle)
-                                        .foregroundStyle(isCurrent ? Color.accentColor : Color.primary)
-                                    Text([song.artist, song.album].compactMap { $0 }.joined(separator: " — "))
-                                        .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                        HStack(spacing: 8) {
+                            // The queue number is the drag handle: long-press it, then drag to reorder.
+                            Text(verbatim: "\(index + 1)")
+                                .font(.callout.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                                .frame(width: 44, height: 48, alignment: .trailing)
+                                .contentShape(Rectangle())
+                                .draggable(QueueDragItem(queueID: song.queueID ?? -1)) {
+                                    dragPreview(song, index)
                                 }
-                                Spacer()
-                                if isCurrent {
-                                    Image(systemName: "speaker.wave.2.fill").foregroundStyle(Color.accentColor)
+
+                            // Tap the song to play it. Long-press it for Play next / Remove.
+                            Button {
+                                if let id = song.queueID {
+                                    model.perform(flash: "q|\(song.id)") { try await $0.playID(id) }
+                                }
+                            } label: {
+                                HStack {
+                                    VStack(alignment: .leading) {
+                                        HStack(spacing: 8) {
+                                            Text(song.displayTitle)
+                                                .foregroundStyle(isCurrent ? Color.accentColor : Color.primary)
+                                                .lineLimit(1)
+                                            Spacer(minLength: 4)
+                                            if song.duration > 0 {
+                                                Text(clock(song.duration))
+                                                    .font(.caption.monospacedDigit())
+                                                    .foregroundStyle(.secondary)
+                                                    .fixedSize()
+                                            }
+                                        }
+                                        Text([song.artist, song.album].compactMap { $0 }.joined(separator: " — "))
+                                            .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                                    }
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    if isCurrent {
+                                        Image(systemName: "speaker.wave.2.fill")
+                                            .foregroundStyle(Color.accentColor)
+                                    }
+                                }
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .contextMenu {
+                                Button {
+                                    model.playNextInQueue(song)
+                                } label: {
+                                    Label("Play next", systemImage: "text.line.first.and.arrowtriangle.forward")
+                                }
+                                Button(role: .destructive) {
+                                    model.removeFromQueue(song)
+                                } label: {
+                                    Label("Remove track", systemImage: "trash")
                                 }
                             }
-                            .contentShape(Rectangle())
                         }
-                        .buttonStyle(.plain)
-                        .draggable(QueueDragItem(queueID: song.queueID ?? -1))   // long-press, then drag
                         .rowFlash("q|\(song.id)")
                     }
-                    .onDelete { offsets in
-                        let ids = offsets.compactMap { model.queue[$0].queueID }
-                        model.perform { c in for id in ids { try await c.deleteID(id) } }
-                    }
-                    // Reordering by long-pressing a row and dropping it elsewhere
+                    // Drop target for rows dragged by their number
                     .dropDestination(for: QueueDragItem.self) { items, index in
                         guard let item = items.first else { return }
                         model.moveQueueItem(id: item.queueID, toInsertionIndex: index)
                     }
                 }
+                .onHorizontalSwipe(right: { switchTab(.playing) })
                 .navigationTitle(queueTitle)
                 .toolbar {
                     ToolbarItem(placement: .topBarLeading) {
@@ -308,10 +407,51 @@ struct QueueView: View {
                         .disabled(currentRowID == nil)
                         .accessibilityLabel("Scroll to current song")
                     }
+                    #if compiler(>=6.2)
+                    if #available(iOS 26.0, *) {
+                        ToolbarSpacer(.fixed, placement: .topBarLeading)
+                    }
+                    #endif
+                    ToolbarItem(placement: .topBarLeading) {
+                        Button {
+                            showSaveSheet = true
+                        } label: {
+                            Image(systemName: "square.and.arrow.down")
+                        }
+                        .disabled(model.queue.isEmpty)
+                        .accessibilityLabel("Save queue as playlist")
+                    }
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Menu {
+                            Section("Sort queue by") {
+                                Button { model.sortQueue(by: .artist) } label: {
+                                    Label("Artist", systemImage: "music.mic")
+                                }
+                                Button { model.sortQueue(by: .title) } label: {
+                                    Label("Song Title", systemImage: "textformat")
+                                }
+                            }
+                        } label: {
+                            Image(systemName: "arrow.up.arrow.down")
+                        }
+                        .disabled(model.queue.count < 2)
+                        .accessibilityLabel("Sort queue")
+                    }
+                    // iOS 26 merges neighbouring toolbar buttons into one pill; keep these two apart.
+                    #if compiler(>=6.2)
+                    if #available(iOS 26.0, *) {
+                        ToolbarSpacer(.fixed, placement: .topBarTrailing)
+                    }
+                    #endif
                     ToolbarItem(placement: .topBarTrailing) {
                         Button("Clear", role: .destructive) { confirmClear = true }
                             .disabled(model.queue.isEmpty)
                     }
+                }
+                .sheet(isPresented: $showSaveSheet) {
+                    SavePlaylistSheet()
+                        .environmentObject(model)
+                        .presentationDetents([.medium, .large])
                 }
                 .confirmationDialog("Clear the queue?", isPresented: $confirmClear,
                                     titleVisibility: .visible) {
@@ -322,6 +462,130 @@ struct QueueView: View {
                 } message: {
                     Text(clearMessage)
                 }
+            }
+        }
+    }
+}
+
+// MARK: - Save queue as playlist
+
+struct SavePlaylistSheet: View {
+    @EnvironmentObject var model: PlayerModel
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var names: [String] = []
+    @State private var loading = true
+    @State private var showNewAlert = false
+    @State private var newName = ""
+    @State private var target: String?          // an existing playlist waiting for Add / Replace
+    @State private var working = false
+    @State private var errorText: String?
+
+    private var songCount: String {
+        model.queue.count == 1 ? "1 song" : "\(model.queue.count) songs"
+    }
+
+    var body: some View {
+        NavigationStack {
+            List {
+                if let errorText {
+                    Section { Text(errorText).foregroundStyle(.red) }
+                }
+
+                Section {
+                    Button {
+                        newName = ""
+                        showNewAlert = true
+                    } label: {
+                        Label("New playlist\u{2026}", systemImage: "plus")
+                    }
+                }
+
+                Section {
+                    if loading {
+                        ProgressView()
+                    } else if names.isEmpty {
+                        Text("No saved playlists yet").foregroundStyle(.secondary)
+                    }
+                    ForEach(names, id: \.self) { name in
+                        Button {
+                            target = name
+                        } label: {
+                            Label(name, systemImage: "music.note.list")
+                        }
+                        .foregroundStyle(.primary)
+                    }
+                } header: {
+                    Text("Save to existing playlist")
+                }
+            }
+            .disabled(working)
+            .navigationTitle("Save Queue")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
+            }
+            .alert("New Playlist", isPresented: $showNewAlert) {
+                TextField("Playlist name", text: $newName)
+                Button("Save") { saveNew() }
+                Button("Cancel", role: .cancel) { }
+            } message: {
+                Text("Saves the \(songCount) in the queue.")
+            }
+            .confirmationDialog(
+                "Save to \u{201C}\(target ?? "")\u{201D}",
+                isPresented: Binding(get: { target != nil }, set: { if !$0 { target = nil } }),
+                titleVisibility: .visible,
+                presenting: target
+            ) { name in
+                Button("Add to end of playlist") { save(name, mode: .append) }
+                Button("Replace playlist", role: .destructive) { save(name, mode: .replace) }
+                Button("Cancel", role: .cancel) { }
+            } message: { _ in
+                Text("What should happen to the songs already in this playlist?")
+            }
+            .task {
+                do { names = try await model.client.listPlaylists() }
+                catch { errorText = error.localizedDescription }
+                loading = false
+            }
+        }
+    }
+
+    private func validationError(_ name: String) -> String? {
+        if name.isEmpty { return "Enter a name for the playlist." }
+        if name.contains("/") || name.contains("\n") { return "Playlist names can\u{2019}t contain \u{201C}/\u{201D} or line breaks." }
+        return nil
+    }
+
+    private func saveNew() {
+        let name = newName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let problem = validationError(name) { errorText = problem; return }
+        errorText = nil
+        if names.contains(name) {
+            // That name exists already: ask whether to add to it or replace it.
+            Task {
+                try? await Task.sleep(nanoseconds: 400_000_000)   // let the alert finish closing
+                target = name
+            }
+        } else {
+            save(name, mode: .new)
+        }
+    }
+
+    private func save(_ name: String, mode: PlaylistSaveMode) {
+        working = true
+        errorText = nil
+        Task {
+            do {
+                try await model.client.saveQueue(as: name, mode: mode)
+                Haptics.success()
+                model.showToast(mode == .append ? "Added to \u{201C}\(name)\u{201D}" : "Saved \u{201C}\(name)\u{201D}")
+                dismiss()
+            } catch {
+                errorText = error.localizedDescription
+                Haptics.error()
+                working = false
             }
         }
     }
@@ -763,8 +1027,8 @@ struct SearchView: View {
                 if !results.artists.isEmpty {
                     Section("Artists") {
                         ForEach(results.artists) { hit in
-                            // Tapping an artist shows all of their tracks.
-                            NavigationLink(value: LibraryRoute.tracks(title: hit.name, filters: hit.filters)) {
+                            // Tapping an artist shows their albums; tapping an album shows its tracks.
+                            NavigationLink(value: LibraryRoute.albums(title: hit.name, filters: hit.filters)) {
                                 Label(hit.name, systemImage: "music.mic")
                             }
                             .queueActions(.filters(hit.filters), name: hit.name)
@@ -957,6 +1221,8 @@ struct SettingsView: View {
     @State private var editorProfile: ServerProfile?
     @AppStorage("pauseOnCall") private var pauseOnCall = true
     @AppStorage("resumeAfterCall") private var resumeAfterCall = true
+    @AppStorage("showAlbumArt") private var showAlbumArt = true
+    @AppStorage("cacheAlbumArt") private var cacheAlbumArt = true
     @AppStorage("showAudioInfo") private var showAudioInfo = true
     @AppStorage("volumeControlMode") private var volumeMode = "auto"
 
@@ -1042,6 +1308,15 @@ struct SettingsView: View {
                 }
 
                 Section {
+                    Toggle("Show album art", isOn: $showAlbumArt)
+                    Toggle("Cache album art", isOn: $cacheAlbumArt)
+                } header: {
+                    Text("Album art")
+                } footer: {
+                    Text("Covers come from your MPD server and appear on the Playing tab only. Turning the cache off deletes the saved images, and covers are then fetched again each time.")
+                }
+
+                Section {
                     Toggle("Pause during phone calls", isOn: $pauseOnCall)
                     Toggle("Resume after call ends", isOn: $resumeAfterCall)
                         .disabled(!pauseOnCall)
@@ -1053,6 +1328,8 @@ struct SettingsView: View {
             }
             .navigationTitle("Settings")
             .onAppear { model.reloadOutputs() }
+            .onChange(of: showAlbumArt) { _, _ in model.reloadArtwork() }
+            .onChange(of: cacheAlbumArt) { _, on in if !on { ArtCache.shared.clear() } }
             .sheet(item: $editorProfile) { p in
                 ServerEditor(profile: p)
                     .environmentObject(store)
