@@ -6,16 +6,16 @@ on:
       runner:
         description: Runner image (switch if one has no free Macs)
         type: choice
-        default: macos-26
+        default: xcode-27
         options:
-          - macos-26
           - xcode-27
+          - macos-26
   push:
     branches: [main]
 
 jobs:
   build:
-    runs-on: ${{ inputs.runner || 'macos-26' }}   # Apple Silicon; macos-26 = Xcode 26 / iOS 26 SDK
+    runs-on: ${{ inputs.runner || 'xcode-27' }}   # Apple Silicon; pushes use xcode-27, the Run workflow menu offers macos-26 too
     steps:
       - uses: actions/checkout@v4
 
@@ -32,8 +32,8 @@ jobs:
         run: |
           set -o pipefail
           xcodebuild \
-            -project MPDClient.xcodeproj \
-            -scheme MPDClient \
+            -project vibeMPD.xcodeproj \
+            -scheme vibeMPD \
             -configuration Release \
             -sdk iphoneos \
             -destination 'generic/platform=iOS' \
@@ -46,10 +46,10 @@ jobs:
       - name: Package IPA
         run: |
           mkdir Payload
-          cp -R build/Build/Products/Release-iphoneos/MPDClient.app Payload/
-          zip -qry MPDClient.ipa Payload
+          cp -R build/Build/Products/Release-iphoneos/vibeMPD.app Payload/
+          zip -qry vibeMPD.ipa Payload
 
       - uses: actions/upload-artifact@v4
         with:
-          name: MPDClient-ipa
-          path: MPDClient.ipa
+          name: vibeMPD-ipa
+          path: vibeMPD.ipa
