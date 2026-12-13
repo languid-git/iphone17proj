@@ -9,7 +9,6 @@ on:
         default: macos-26
         options:
           - macos-26
-          - macos-15
           - xcode-27
   push:
     branches: [main]
