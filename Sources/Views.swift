@@ -87,6 +87,7 @@ struct NowPlayingView: View {
     @State private var editingVolume = false
     @State private var scrub: Double = 0
     @State private var scrubbing = false
+    @State private var showInfoAlert = false
 
     @AppStorage("volumeControlMode") private var volumeMode = "auto"
 
@@ -95,6 +96,7 @@ struct NowPlayingView: View {
     private var stopped: Bool { model.status.state == "stop" }
     @AppStorage("showLoopButton") private var showLoopButton = true
     @AppStorage("showRandomButton") private var showRandomButton = true
+    @AppStorage("showInfoButton") private var showInfoButton = true
 
     /// The cover from the server, or the music note when the song has none.
     @ViewBuilder private func artworkView(side: CGFloat) -> some View {
@@ -159,6 +161,28 @@ struct NowPlayingView: View {
         case "never": return false
         default: return model.status.volume != nil
         }
+    }
+
+    /// Where the current song lives on the server. MPD reports it relative to its music folder.
+    private var trackLocation: (message: String, path: String)? {
+        guard let file = model.current?.file else { return nil }
+        if file.contains("://") { return ("Stream address:\n\(file)", file) }
+        let path = file as NSString
+        let folder = path.deletingLastPathComponent
+        return ("Folder: \(folder.isEmpty ? "(top of the music folder)" : folder)\nFile: \(path.lastPathComponent)", file)
+    }
+
+    private var infoButton: some View {
+        Button {
+            showInfoAlert = true
+        } label: {
+            Image(systemName: "info.circle")
+                .font(.title3)
+                .frame(width: 44, height: 44)
+                .foregroundStyle(Color.secondary)
+        }
+        .disabled(model.current == nil)
+        .accessibilityLabel("Track info")
     }
 
     /// Off -> one song -> all -> off. Grey when off, filled colour when on.
@@ -280,9 +304,10 @@ struct NowPlayingView: View {
             .font(.title)
             .frame(maxWidth: 360)
 
-            if showLoopButton || showRandomButton {
+            if showInfoButton || showLoopButton || showRandomButton {
                 HStack(spacing: 28) {
-                    if showLoopButton { loopButton }          // left of random
+                    if showInfoButton { infoButton }          // left of loop and random
+                    if showLoopButton { loopButton }
                     if showRandomButton { randomButton }
                 }
             }
@@ -310,6 +335,14 @@ struct NowPlayingView: View {
             swipeZone
         }
         .padding()
+        .alert("Track location", isPresented: $showInfoAlert) {
+            Button("Copy path") {
+                if let path = trackLocation?.path { UIPasteboard.general.string = path }
+            }
+            Button("Done", role: .cancel) { }
+        } message: {
+            Text(trackLocation?.message ?? "")
+        }
         .onAppear {
             volume = Double(model.status.volume ?? 0)
             scrub = model.elapsed
@@ -1274,6 +1307,7 @@ struct SettingsView: View {
     @AppStorage("showAlbumArt") private var showAlbumArt = true
     @AppStorage("showLoopButton") private var showLoopButton = true
     @AppStorage("showRandomButton") private var showRandomButton = true
+    @AppStorage("showInfoButton") private var showInfoButton = true
     @AppStorage("cacheAlbumArt") private var cacheAlbumArt = true
     @AppStorage("showAudioInfo") private var showAudioInfo = true
     @AppStorage("volumeControlMode") private var volumeMode = "auto"
@@ -1353,6 +1387,7 @@ struct SettingsView: View {
                         Text("Always hide").tag("never")
                     }
                     Toggle("Show file type, format and bitrate", isOn: $showAudioInfo)
+                    Toggle("Show track info button", isOn: $showInfoButton)
                     Toggle("Show loop button", isOn: $showLoopButton)
                     Toggle("Show random button", isOn: $showRandomButton)
                 } header: {
