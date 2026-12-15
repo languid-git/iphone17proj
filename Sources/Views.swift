@@ -5,6 +5,20 @@ import UniformTypeIdentifiers
 
 enum AppTab: Hashable { case playing, queue, library, search, settings }
 
+extension View {
+    /// Since iPadOS 18 the tab bar floats at the TOP of an iPad screen, and there is no setting to
+    /// change that. The system puts it at the bottom whenever the window is "compact" wide (as in
+    /// Slide Over), so on iPad we tell the tab view it is compact. iPhones are left alone.
+    @ViewBuilder
+    func bottomTabBarOnIPad() -> some View {
+        if UIDevice.current.userInterfaceIdiom == .pad {
+            environment(\.horizontalSizeClass, .compact)
+        } else {
+            self
+        }
+    }
+}
+
 /// Lets a screen ask the tab bar to switch tabs (used by the swipe gestures).
 private struct SwitchTabKey: EnvironmentKey {
     static let defaultValue: (AppTab) -> Void = { _ in }
@@ -52,6 +66,7 @@ struct ContentView: View {
                 .tabItem { Label("Settings", systemImage: "gear") }
                 .tag(AppTab.settings)
         }
+        .bottomTabBarOnIPad()
         .environment(\.switchTab, { target in tab = target })
         .overlay(alignment: .bottom) { ToastOverlay() }
     }
@@ -1305,6 +1320,7 @@ struct SettingsView: View {
     @AppStorage("pauseOnCall") private var pauseOnCall = true
     @AppStorage("resumeAfterCall") private var resumeAfterCall = true
     @AppStorage("showAlbumArt") private var showAlbumArt = true
+    @AppStorage("hapticsEnabled") private var hapticsEnabled = true
     @AppStorage("showLoopButton") private var showLoopButton = true
     @AppStorage("showRandomButton") private var showRandomButton = true
     @AppStorage("showInfoButton") private var showInfoButton = true
@@ -1411,6 +1427,14 @@ struct SettingsView: View {
                     Text("Album art")
                 } footer: {
                     Text("Covers come from your MPD server and appear on the Playing tab only. Turning the cache off deletes the saved images, and covers are then fetched again each time.")
+                }
+
+                Section {
+                    Toggle("Haptic feedback", isOn: $hapticsEnabled)
+                } header: {
+                    Text("Feedback")
+                } footer: {
+                    Text("Short vibrations when you tap, add or move things. The on-screen highlights and messages stay.")
                 }
 
                 Section {
