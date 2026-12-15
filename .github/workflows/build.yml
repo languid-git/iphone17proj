@@ -10,12 +10,12 @@ on:
         options:
           - xcode-27
           - macos-26
-  push:
-    branches: [main]
+  # No push trigger: uploading or editing files on GitHub never starts a build.
+  # Builds only run when you click "Run workflow" in the Actions tab.
 
 jobs:
   build:
-    runs-on: ${{ inputs.runner || 'xcode-27' }}   # Apple Silicon; pushes use xcode-27, the Run workflow menu offers macos-26 too
+    runs-on: ${{ inputs.runner || 'xcode-27' }}   # Apple Silicon; chosen in the Run workflow menu (xcode-27 is the default)
     steps:
       - uses: actions/checkout@v4
 
