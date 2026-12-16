@@ -8,11 +8,27 @@ enum QueueSortKey {
     var label: String { self == .artist ? "artist" : "song title" }
 }
 
+/// Every vibration in the app goes through here, so one setting (Settings > Feedback) controls them all.
 @MainActor
 enum Haptics {
-    static func tap() { UIImpactFeedbackGenerator(style: .light).impactOccurred() }
-    static func success() { UINotificationFeedbackGenerator().notificationOccurred(.success) }
-    static func error() { UINotificationFeedbackGenerator().notificationOccurred(.error) }
+    private static var enabled: Bool {
+        UserDefaults.standard.object(forKey: "hapticsEnabled") as? Bool ?? true
+    }
+
+    static func tap() {
+        guard enabled else { return }
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+    }
+
+    static func success() {
+        guard enabled else { return }
+        UINotificationFeedbackGenerator().notificationOccurred(.success)
+    }
+
+    static func error() {
+        guard enabled else { return }
+        UINotificationFeedbackGenerator().notificationOccurred(.error)
+    }
 }
 
 /// Connection design
@@ -22,6 +38,7 @@ enum Haptics {
 /// - heartbeat     : a `status` every 15 s on the command connection. This keeps it alive
 ///                   (MPD closes silent connections after `connection_timeout`, 60 s by
 ///                   default), detects dead links, and corrects the local elapsed-time clock.
+/// - artService   : third connection, used only to download album art
 /// - ticker        : advances `elapsed` locally every 0.5 s while playing, because `idle`
 ///                   announces events, not the passing of time.
 @MainActor
@@ -62,7 +79,7 @@ final class PlayerModel: ObservableObject {
             if defaults.object(forKey: "showRandomButton") == nil { defaults.set(old, forKey: "showRandomButton") }
             defaults.removeObject(forKey: "showLoopRandom")
         }
-        UserDefaults.standard.register(defaults: ["showAlbumArt": true, "cacheAlbumArt": true])
+        UserDefaults.standard.register(defaults: ["showAlbumArt": true, "cacheAlbumArt": true, "hapticsEnabled": true])
         nowPlaying.configureRemoteCommands(model: self)
         callMonitor = CallMonitor(model: self)
         tickTask = Task { [weak self] in

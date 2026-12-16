@@ -75,7 +75,7 @@ final class NowPlayingController {
                 player = p
             }
         } catch {
-            print("Audio session error: \(error)")
+            // Not fatal: the app still works, there just won't be lock-screen controls.
         }
     }
 

@@ -615,12 +615,6 @@ actor MPDClient {
         }
     }
 
-    /// Adds every matching song to the queue in one command.
-    func addAll(matching filters: [TagFilter]) async throws {
-        guard let e = Self.expression(filters) else { return }
-        try await command("findadd \(Self.quote(e))", timeout: 30)
-    }
-
     // MARK: queue operations (add / play next / replace)
 
     /// Turns "something the user long-pressed" into an ordered list of song files.
