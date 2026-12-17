@@ -1346,6 +1346,7 @@ struct SettingsView: View {
     @EnvironmentObject var store: ProfileStore
     @State private var editorProfile: ServerProfile?
     @State private var stats: [(String, String)] = []
+    @State private var statsExpanded = false
     @AppStorage("pauseOnCall") private var pauseOnCall = true
     @AppStorage("resumeAfterCall") private var resumeAfterCall = true
     @AppStorage("showAlbumArt") private var showAlbumArt = true
@@ -1468,24 +1469,41 @@ struct SettingsView: View {
                 }
 
                 Section {
-                    if stats.isEmpty {
-                        Text(model.connected ? "Loading\u{2026}" : "Not connected.")
-                            .foregroundStyle(.secondary)
-                    }
-                    ForEach(Array(stats.enumerated()), id: \.offset) { _, pair in
-                        HStack {
-                            Text(Self.statLabel(pair.0))
-                            Spacer()
-                            Text(verbatim: Self.statValue(pair.0, pair.1)).foregroundStyle(.secondary)
+                    if statsExpanded {
+                        if stats.isEmpty {
+                            Text(model.connected ? "Loading\u{2026}" : "Not connected.")
+                                .foregroundStyle(.secondary)
+                        }
+                        ForEach(Array(stats.enumerated()), id: \.offset) { _, pair in
+                            HStack {
+                                Text(Self.statLabel(pair.0))
+                                Spacer()
+                                Text(verbatim: Self.statValue(pair.0, pair.1)).foregroundStyle(.secondary)
+                            }
                         }
                     }
                 } header: {
-                    Text("Stats")
+                    // Tapping the heading opens or closes the section; stats are fetched only when opened.
+                    Button {
+                        withAnimation { statsExpanded.toggle() }
+                        if statsExpanded { loadStats() }
+                    } label: {
+                        HStack {
+                            Text("Stats")
+                            Spacer()
+                            Image(systemName: "chevron.right")
+                                .rotationEffect(.degrees(statsExpanded ? 90 : 0))
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Stats")
+                    .accessibilityValue(statsExpanded ? "Expanded" : "Collapsed")
                 }
             }
             .navigationTitle("Settings")
-            .onAppear { model.reloadOutputs(); loadStats() }
-            .onChange(of: model.connected) { _, _ in loadStats() }
+            .onAppear { model.reloadOutputs() }
+            .onChange(of: model.connected) { _, _ in if statsExpanded { loadStats() } }
             .onChange(of: showAlbumArt) { _, _ in model.reloadArtwork() }
             .onChange(of: cacheAlbumArt) { _, on in if !on { ArtCache.shared.clear() } }
             .sheet(item: $editorProfile) { p in
