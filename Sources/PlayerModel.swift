@@ -50,12 +50,6 @@ final class PlayerModel: ObservableObject {
     private static let watched = ["player", "mixer", "playlist", "options", "output"]
 
     init() {
-        let defaults = UserDefaults.standard
-        if let old = defaults.object(forKey: "showLoopRandom") as? Bool {     // earlier single setting
-            if defaults.object(forKey: "showLoopButton") == nil { defaults.set(old, forKey: "showLoopButton") }
-            if defaults.object(forKey: "showRandomButton") == nil { defaults.set(old, forKey: "showRandomButton") }
-            defaults.removeObject(forKey: "showLoopRandom")
-        }
         UserDefaults.standard.register(defaults: ["showAlbumArt": true, "cacheAlbumArt": true])
         nowPlaying.configureRemoteCommands(model: self)
         callMonitor = CallMonitor(model: self)

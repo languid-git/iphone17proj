@@ -303,7 +303,11 @@ actor MPDClient {
             }
         }
         buffer.append(data)
+        // A well-behaved server never sends this much without a line break; refuse to grow forever.
+        if buffer.count > Self.maxBuffered { disconnect(); throw MPDError.closed }
     }
+
+    private static let maxBuffered = 16 * 1024 * 1024
 
     private func readLine() async throws -> String {
         while true {
@@ -406,6 +410,7 @@ actor MPDClient {
     }
 
     private func readBytes(_ count: Int) async throws -> Data {
+        guard count >= 0, count <= Self.maxBuffered else { disconnect(); throw MPDError.closed }
         while buffer.count < count { try await receive() }
         let start = buffer.startIndex
         let chunk = buffer.subdata(in: start..<(start + count))
@@ -453,8 +458,12 @@ actor MPDClient {
         return try await command(cmd, timeout: nil).filter { $0.0 == "changed" }.map { $0.1 }
     }
 
+    /// Quotes a value for the MPD protocol. Line breaks are removed first: MPD reads one command per
+    /// line, so a newline inside a value (from a tag or typed text) could otherwise start a second command.
     static func quote(_ s: String) -> String {
-        "\"" + s.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"") + "\""
+        let flat = s.unicodeScalars.filter { $0 != "\n" && $0 != "\r" && $0 != "\0" }
+        let clean = String(String.UnicodeScalarView(flat))
+        return "\"" + clean.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"") + "\""
     }
 
     // MARK: high level API
@@ -487,7 +496,7 @@ actor MPDClient {
     func pause(_ paused: Bool) async throws { try await command("pause \(paused ? 1 : 0)") }
     func next() async throws { try await command("next") }
     func previous() async throws { try await command("previous") }
-    func seek(to seconds: Double) async throws { try await command("seekcur \(seconds)") }
+    func seek(to seconds: Double) async throws { try await command("seekcur \(String(format: "%.3f", max(0, seconds)))") }
     func setVolume(_ v: Int) async throws { try await command("setvol \(max(0, min(100, v)))") }
     func setRandom(_ on: Bool) async throws { try await command("random \(on ? 1 : 0)") }
     func stop() async throws { try await command("stop") }

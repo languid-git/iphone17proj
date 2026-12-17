@@ -24,7 +24,6 @@ final class ProfileStore: ObservableObject {
 
     init() {
         load()
-        migrateLegacySettings()
     }
 
     var selected: ServerProfile? { profiles.first { $0.id == selectedID } }
@@ -73,22 +72,6 @@ final class ProfileStore: ObservableObject {
         let d = UserDefaults.standard
         if let data = try? JSONEncoder().encode(profiles) { d.set(data, forKey: profilesKey) }
         d.set(selectedID?.uuidString, forKey: selectedKey)
-    }
-
-    /// Carries over the single host/port/password from the previous version of the app.
-    private func migrateLegacySettings() {
-        guard profiles.isEmpty else { return }
-        let d = UserDefaults.standard
-        guard let host = d.string(forKey: "host"), !host.isEmpty else { return }
-        let port = (d.object(forKey: "port") as? Int) ?? 6600
-        let p = ServerProfile(name: host, host: host, port: port)
-        Keychain.set(Keychain.get("mpd-password") ?? "", for: p.passwordAccount)
-        Keychain.set("", for: "mpd-password")
-        d.removeObject(forKey: "host")
-        d.removeObject(forKey: "port")
-        profiles = [p]
-        selectedID = p.id
-        save()
     }
 }
 

@@ -27,8 +27,8 @@ enum Keychain {
         guard !value.isEmpty else { return }
         var add = baseQuery(account)
         add[kSecValueData as String] = Data(value.utf8)
-        // AfterFirstUnlock so background reconnects can still read it
-        add[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
+        // AfterFirstUnlock so background reconnects can still read it; ThisDeviceOnly keeps it out of backups
+        add[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
         SecItemAdd(add as CFDictionary, nil)
     }
 }
