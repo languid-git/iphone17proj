@@ -1345,6 +1345,7 @@ struct SettingsView: View {
     @EnvironmentObject var model: PlayerModel
     @EnvironmentObject var store: ProfileStore
     @State private var editorProfile: ServerProfile?
+    @State private var stats: [(String, String)] = []
     @AppStorage("pauseOnCall") private var pauseOnCall = true
     @AppStorage("resumeAfterCall") private var resumeAfterCall = true
     @AppStorage("showAlbumArt") private var showAlbumArt = true
@@ -1465,9 +1466,26 @@ struct SettingsView: View {
                 } footer: {
                     Text("Pauses playback when a call starts ringing. Works for cellular, FaceTime and other calls that use the iPhone's call screen. It resumes only if the call is what paused the music.")
                 }
+
+                Section {
+                    if stats.isEmpty {
+                        Text(model.connected ? "Loading\u{2026}" : "Not connected.")
+                            .foregroundStyle(.secondary)
+                    }
+                    ForEach(Array(stats.enumerated()), id: \.offset) { _, pair in
+                        HStack {
+                            Text(Self.statLabel(pair.0))
+                            Spacer()
+                            Text(verbatim: Self.statValue(pair.0, pair.1)).foregroundStyle(.secondary)
+                        }
+                    }
+                } header: {
+                    Text("Stats")
+                }
             }
             .navigationTitle("Settings")
-            .onAppear { model.reloadOutputs() }
+            .onAppear { model.reloadOutputs(); loadStats() }
+            .onChange(of: model.connected) { _, _ in loadStats() }
             .onChange(of: showAlbumArt) { _, _ in model.reloadArtwork() }
             .onChange(of: cacheAlbumArt) { _, on in if !on { ArtCache.shared.clear() } }
             .sheet(item: $editorProfile) { p in
@@ -1475,6 +1493,44 @@ struct SettingsView: View {
                     .environmentObject(store)
                     .environmentObject(model)
             }
+        }
+    }
+
+    // MARK: Stats
+
+    private func loadStats() {
+        guard model.connected else { stats = []; return }
+        Task {
+            if let result = try? await model.client.stats() { stats = result }
+        }
+    }
+
+    private static func statLabel(_ key: String) -> String {
+        switch key {
+        case "artists": return "Artists"
+        case "albums": return "Albums"
+        case "songs": return "Songs"
+        case "uptime": return "Uptime"
+        case "playtime": return "Play time"
+        case "db_playtime": return "Database play time"
+        case "db_update": return "Database updated"
+        default: return key
+        }
+    }
+
+    private static func statValue(_ key: String, _ value: String) -> String {
+        guard let n = Double(value) else { return value }
+        switch key {
+        case "uptime", "playtime", "db_playtime":
+            let t = Int(n)
+            let d = t / 86400, h = (t % 86400) / 3600, m = (t % 3600) / 60, sec = t % 60
+            if d > 0 { return "\(d)d \(h)h \(m)m" }
+            if h > 0 { return "\(h)h \(m)m \(sec)s" }
+            return "\(m)m \(sec)s"
+        case "db_update":
+            return Date(timeIntervalSince1970: n).formatted(date: .abbreviated, time: .shortened)
+        default:
+            return Int(n).formatted(.number)      // counts with thousands separators
         }
     }
 

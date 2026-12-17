@@ -533,6 +533,11 @@ actor MPDClient {
 
     // MARK: audio outputs
 
+    /// The server's `stats` reply, in the order MPD sends it.
+    func stats() async throws -> [(String, String)] {
+        try await command("stats")
+    }
+
     func outputs() async throws -> [MPDOutput] {
         let pairs = try await command("outputs")
         var result: [MPDOutput] = []
