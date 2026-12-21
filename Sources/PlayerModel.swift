@@ -8,6 +8,12 @@ enum QueueSortKey {
     var label: String { self == .artist ? "artist" : "song title" }
 }
 
+/// Holds only the current play position (seconds).
+@MainActor
+final class PlaybackClock: ObservableObject {
+    @Published var elapsed: Double = 0
+}
+
 /// Connection design
 /// - `client`      : command connection (play, add, status, ...)
 /// - `idleClient`  : second connection that only sits in MPD's `idle` command and wakes
@@ -23,7 +29,13 @@ final class PlayerModel: ObservableObject {
     @Published var status = MPDStatus()
     @Published var current: MPDSong?
     @Published var queue: [MPDSong] = []
-    @Published var elapsed: Double = 0          // interpolated; use this for UI
+    /// The interpolated play position lives in its own object, so that its twice-a-second updates
+    /// redraw only the Playing screen, not every screen (that made the Queue's menus flicker).
+    let clock = PlaybackClock()
+    var elapsed: Double {
+        get { clock.elapsed }
+        set { clock.elapsed = newValue }
+    }
     @Published var connected = false
     @Published var errorMessage: String?
     @Published var toast: String?               // short confirmation, e.g. "Added to queue"

@@ -102,6 +102,7 @@ struct ToastOverlay: View {
 
 struct NowPlayingView: View {
     @EnvironmentObject var model: PlayerModel
+    @EnvironmentObject var clock: PlaybackClock
     @State private var volume: Double = 0
     @State private var editingVolume = false
     @State private var scrub: Double = 0
@@ -304,7 +305,7 @@ struct NowPlayingView: View {
                 }
                 .disabled(model.status.duration == 0)
                 HStack {
-                    Text(fmt(scrubbing ? scrub : model.elapsed))
+                    Text(fmt(scrubbing ? scrub : clock.elapsed))
                     Spacer()
                     Text(fmt(model.status.duration))
                 }
@@ -378,12 +379,12 @@ struct NowPlayingView: View {
         }
         .onAppear {
             volume = Double(model.status.volume ?? 0)
-            scrub = model.elapsed
+            scrub = clock.elapsed
         }
         .onChange(of: model.status.volume) { _, new in
             if !editingVolume, let new { volume = Double(new) }
         }
-        .onChange(of: model.elapsed) { _, new in
+        .onChange(of: clock.elapsed) { _, new in
             if !scrubbing { scrub = new }
         }
     }

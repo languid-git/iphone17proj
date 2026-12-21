@@ -9,6 +9,7 @@ struct MPDClientApp: App {
         WindowGroup {
             ContentView()
                 .environmentObject(model)
+                .environmentObject(model.clock)
                 .environmentObject(store)
                 .onAppear {
                     if let profile = store.selected { model.connect(to: profile) }
