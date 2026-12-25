@@ -42,6 +42,9 @@ targets:
           - UIInterfaceOrientationPortraitUpsideDown
           - UIInterfaceOrientationLandscapeLeft
           - UIInterfaceOrientationLandscapeRight
+        # lets AVPlayer open the plain-http MPD stream (media only; nothing else may use http)
+        NSAppTransportSecurity:
+          NSAllowsArbitraryLoadsForMedia: true
         NSLocalNetworkUsageDescription: Connects to your MPD server on your local network.
         UIBackgroundModes:
           - audio
