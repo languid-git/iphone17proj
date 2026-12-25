@@ -13,7 +13,9 @@ final class NowPlayingController {
     private var player: AVAudioPlayer?
     private var commandsConfigured = false
     private var interruptionObserver: NSObjectProtocol?
-    private let artwork = NowPlayingController.makeArtwork()
+    private let placeholder = NowPlayingController.makeArtwork()
+    private var coverImage: UIImage?
+    private var coverArtwork: MPMediaItemArtwork?
 
     // MARK: remote commands
 
@@ -95,7 +97,7 @@ final class NowPlayingController {
 
     // MARK: updates
 
-    func update(status: MPDStatus, song: MPDSong?) {
+    func update(status: MPDStatus, song: MPDSong?, queueCount: Int, cover: UIImage?) {
         let center = MPNowPlayingInfoCenter.default()
 
         guard status.state != "stop", let song else {
@@ -107,16 +109,42 @@ final class NowPlayingController {
 
         if player?.isPlaying == false { player?.play() }
 
-        center.nowPlayingInfo = [
+        // The lock screen has no spare fields, so the queue position and audio format ride along
+        // in the album line (the album name goes last so that it is what gets cut off if it is long).
+        var details: [String] = []
+        if let pos = status.songPos, queueCount > 0 { details.append("\(pos + 1) of \(queueCount)") }
+        let ext = (song.file as NSString).pathExtension.uppercased()
+        var format: [String] = []
+        if !ext.isEmpty, ext.count <= 5 { format.append(ext) }
+        if let f = status.audioFormat { format.append(f) }
+        if !format.isEmpty { details.append(format.joined(separator: " "))}
+        if let album = song.album, !album.isEmpty { details.append(album) }
+
+        var info: [String: Any] = [
             MPMediaItemPropertyTitle: song.displayTitle,
             MPMediaItemPropertyArtist: song.artist ?? "",
-            MPMediaItemPropertyAlbumTitle: song.album ?? "",
+            MPMediaItemPropertyAlbumTitle: details.joined(separator: " · "),
             MPMediaItemPropertyPlaybackDuration: status.duration,
             MPNowPlayingInfoPropertyElapsedPlaybackTime: status.elapsed,
             MPNowPlayingInfoPropertyPlaybackRate: status.isPlaying ? 1.0 : 0.0,
-            MPMediaItemPropertyArtwork: artwork
+            MPMediaItemPropertyArtwork: artwork(for: cover)
         ]
+        if let pos = status.songPos, queueCount > 0 {
+            info[MPNowPlayingInfoPropertyPlaybackQueueIndex] = pos
+            info[MPNowPlayingInfoPropertyPlaybackQueueCount] = queueCount
+        }
+        center.nowPlayingInfo = info
         center.playbackState = status.isPlaying ? .playing : .paused
+    }
+
+    /// The real cover when there is one, otherwise the music note. Rebuilt only when the cover changes.
+    private func artwork(for cover: UIImage?) -> MPMediaItemArtwork {
+        guard let cover else { return placeholder }
+        if coverImage !== cover {
+            coverImage = cover
+            coverArtwork = MPMediaItemArtwork(boundsSize: cover.size) { _ in cover }
+        }
+        return coverArtwork ?? placeholder
     }
 
     // MARK: helpers

@@ -19,36 +19,6 @@ extension View {
     }
 }
 
-/// Lets a screen ask the tab bar to switch tabs (used by the swipe gestures).
-private struct SwitchTabKey: EnvironmentKey {
-    static let defaultValue: (AppTab) -> Void = { _ in }
-}
-
-extension EnvironmentValues {
-    var switchTab: (AppTab) -> Void {
-        get { self[SwitchTabKey.self] }
-        set { self[SwitchTabKey.self] = newValue }
-    }
-}
-
-extension View {
-    /// Fires only for horizontal swipes, so vertical scrolling is never mistaken for one.
-    /// `easy` accepts shorter, more diagonal swipes (a thumb sweeps in an arc, not a straight line).
-    func onHorizontalSwipe(left: (() -> Void)? = nil, right: (() -> Void)? = nil,
-                           easy: Bool = false) -> some View {
-        let distance: CGFloat = easy ? 45 : 70          // how far the finger must travel sideways
-        let slope: CGFloat = easy ? 1.2 : 2             // how much more sideways than up/down
-        return simultaneousGesture(
-            DragGesture(minimumDistance: easy ? 15 : 25).onEnded { value in
-                let dx = value.translation.width
-                let dy = value.translation.height
-                guard abs(dx) > distance, abs(dx) > abs(dy) * slope else { return }
-                if dx < 0 { left?() } else { right?() }
-            }
-        )
-    }
-}
-
 struct ContentView: View {
     @State private var tab: AppTab = .playing
 
@@ -71,7 +41,6 @@ struct ContentView: View {
                 .tag(AppTab.settings)
         }
         .bottomTabBarOnIPad()
-        .environment(\.switchTab, { target in tab = target })
         .overlay(alignment: .bottom) { ToastOverlay() }
     }
 }
@@ -139,24 +108,12 @@ struct NowPlayingView: View {
     /// Cover size for this screen: about a third of its height, kept within sensible limits
     /// (small iPhones up to the largest iPad).
     private func artworkSide(for size: CGSize) -> CGFloat {
-        max(120, min(size.height * 0.34, min(size.width - 64, 380)))
+        max(132, min(size.height * 0.374, min(size.width - 48, 418)))
     }
 
-    @Environment(\.switchTab) private var switchTab
-
-    /// Swipe left = go to the Queue tab. Easy to trigger with a right-hand thumb.
-    private func swipesToQueue<V: View>(_ view: V) -> some View {
-        view.onHorizontalSwipe(left: { switchTab(.queue) }, easy: true)
-    }
-
-    /// Flexible empty space that also responds to swipes. The sliders are deliberately not
-    /// part of the swipe area, so dragging them never changes tabs.
-    private var swipeZone: some View {
-        swipesToQueue(
-            Color.clear
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .contentShape(Rectangle())
-        )
+    /// Flexible empty space that pushes the content apart on tall screens.
+    private var spacerZone: some View {
+        Color.clear.frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
     /// e.g. "FLAC · 96 kHz / 24-bit · 2304 kbps". Built as a String so numbers never get locale grouping.
@@ -254,16 +211,8 @@ struct NowPlayingView: View {
                 content(in: geo.size)
                     .frame(maxWidth: 560)                                    // readable width on iPad
                     .frame(maxWidth: .infinity, minHeight: geo.size.height)  // fills the screen, centred
-                    // Behind everything: any gap between the controls, and the space beside them, swipes too.
-                    // Sliders and buttons sit on top, so they keep working normally.
-                    .background(swipesToQueue(Color.clear.contentShape(Rectangle())))
             }
             .scrollBounceBehavior(.basedOnSize)   // scrolls only when the screen is too short
-            // A strip down the right edge, full height, where a right thumb naturally starts a swipe.
-            // It sits clear of the sliders (they end about 32 points from the edge).
-            .overlay(alignment: .trailing) {
-                swipesToQueue(Color.clear.frame(width: 28).contentShape(Rectangle()))
-            }
         }
     }
 
@@ -274,10 +223,9 @@ struct NowPlayingView: View {
                 Spacer(minLength: 12)
                 OutputMenu()
             }
-            swipeZone
+            spacerZone
             artworkView(side: artworkSide(for: size))
                 .contentShape(Rectangle())
-                .onHorizontalSwipe(left: { switchTab(.queue) }, easy: true)
 
             VStack(spacing: 4) {
                 Text(model.current?.displayTitle ?? "Nothing playing").font(.title2.bold())
@@ -286,7 +234,6 @@ struct NowPlayingView: View {
             }
             .multilineTextAlignment(.center)
             .contentShape(Rectangle())
-            .onHorizontalSwipe(left: { switchTab(.queue) }, easy: true)
 
             // Seek slider
             VStack(spacing: 2) {
@@ -366,7 +313,7 @@ struct NowPlayingView: View {
             } else if !model.connected {
                 Text("Not connected. Check Settings.").font(.footnote).foregroundStyle(.secondary)
             }
-            swipeZone
+            spacerZone
         }
         .padding()
         .alert("Track location", isPresented: $showInfoAlert) {
@@ -405,7 +352,6 @@ struct QueueView: View {
     @EnvironmentObject var model: PlayerModel
     @State private var confirmClear = false
     @State private var showSaveSheet = false
-    @Environment(\.switchTab) private var switchTab
 
     private var clearMessage: String {            // String, so no locale grouping of the count
         model.queue.count == 1 ? "This removes the song from the queue."
@@ -444,7 +390,8 @@ struct QueueView: View {
                             Text(verbatim: "\(index + 1)")
                                 .font(.callout.monospacedDigit())
                                 .foregroundStyle(.secondary)
-                                .frame(width: 44, height: 48, alignment: .trailing)
+                                .frame(width: 44, alignment: .trailing)
+                                .frame(minHeight: 40)
                                 .contentShape(Rectangle())
                                 .draggable(QueueDragItem(queueID: song.queueID ?? -1)) {
                                     dragPreview(song, index)
@@ -470,14 +417,21 @@ struct QueueView: View {
                                                     .fixedSize()
                                             }
                                         }
-                                        Text([song.artist, song.album].compactMap { $0 }.joined(separator: " — "))
-                                            .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                                        HStack(spacing: 8) {
+                                            Text([song.artist, song.album].compactMap { $0 }.joined(separator: " — "))
+                                                .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                                            Spacer(minLength: 4)
+                                            // Playing indicator sits on the second line, under the
+                                            // length, so the length stays in line with the other rows.
+                                            if isCurrent {
+                                                Image(systemName: "speaker.wave.2.fill")
+                                                    .font(.caption)
+                                                    .foregroundStyle(Color.accentColor)
+                                                    .fixedSize()
+                                            }
+                                        }
                                     }
                                     .frame(maxWidth: .infinity, alignment: .leading)
-                                    if isCurrent {
-                                        Image(systemName: "speaker.wave.2.fill")
-                                            .foregroundStyle(Color.accentColor)
-                                    }
                                 }
                                 .contentShape(Rectangle())
                             }
@@ -496,6 +450,8 @@ struct QueueView: View {
                             }
                         }
                         .rowFlash("q|\(song.id)")
+                        // Half the usual space above and below the text (default is about 15 pt each).
+                        .listRowInsets(EdgeInsets(top: 4, leading: 16, bottom: 4, trailing: 16))
                     }
                     // Reordering. Without this, the list never opens a gap for the dragged row and
                     // the drop is rejected (the row snaps back). The drag itself still starts only
@@ -510,7 +466,6 @@ struct QueueView: View {
                         model.moveQueueItem(id: item.queueID, toInsertionIndex: index)
                     }
                 }
-                .onHorizontalSwipe(left: { switchTab(.library) }, right: { switchTab(.playing) }, easy: true)
                 .navigationTitle(queueTitle)
                 .toolbar {
                     ToolbarItem(placement: .topBarLeading) {
@@ -826,7 +781,6 @@ struct LibraryDestination: View {
 
 struct LibraryView: View {
     @EnvironmentObject var store: ProfileStore
-    @Environment(\.switchTab) private var switchTab
 
     var body: some View {
         NavigationStack {
@@ -850,7 +804,6 @@ struct LibraryView: View {
                 }
             }
             .navigationTitle("Library")
-            .onHorizontalSwipe(right: { switchTab(.queue) }, easy: true)   // top-level list only
             .navigationDestination(for: LibraryRoute.self) { LibraryDestination(route: $0) }
         }
         .id(store.selectedID)    // drop cached folders/albums when the active server changes
@@ -1348,6 +1301,8 @@ struct SettingsView: View {
     @State private var editorProfile: ServerProfile?
     @State private var stats: [(String, String)] = []
     @State private var statsExpanded = false
+    @AppStorage("listenLocally") private var listenLocally = false
+    @AppStorage("streamURL") private var streamURL = ""
     @AppStorage("pauseOnCall") private var pauseOnCall = true
     @AppStorage("resumeAfterCall") private var resumeAfterCall = true
     @AppStorage("showAlbumArt") private var showAlbumArt = true
@@ -1423,6 +1378,21 @@ struct SettingsView: View {
                         Text("Audio outputs")
                     } footer: {
                         Text("Switch on the outputs MPD should play through. Several can be on at once. Long-press an output to use only that one.")
+                    }
+                }
+
+                if model.hasStreamOutput {
+                    Section {
+                        Toggle("Listen on this device", isOn: $listenLocally)
+                        TextField("http://\(store.selected?.host ?? "server"):8000/", text: $streamURL)
+                            .keyboardType(.URL)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .onSubmit { model.syncLocalStream() }
+                    } header: {
+                        Text("Stream")
+                    } footer: {
+                        Text("Plays MPD's HTTP stream output on this phone while MPD is playing, so you can use headphones or AirPlay. Leave the address empty to use the server on port 8000, or enter your output's address. The HTTP output must be switched on above. Expect a few seconds of delay behind MPD, and use an MP3 or AAC encoder, which iOS can play.")
                     }
                 }
 
@@ -1506,6 +1476,7 @@ struct SettingsView: View {
             .onAppear { model.reloadOutputs() }
             .onChange(of: model.connected) { _, _ in if statsExpanded { loadStats() } }
             .onChange(of: showAlbumArt) { _, _ in model.reloadArtwork() }
+            .onChange(of: listenLocally) { _, _ in model.syncLocalStream() }
             .onChange(of: cacheAlbumArt) { _, on in if !on { ArtCache.shared.clear() } }
             .sheet(item: $editorProfile) { p in
                 ServerEditor(profile: p)

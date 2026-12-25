@@ -39,13 +39,17 @@ final class PlayerModel: ObservableObject {
     @Published var connected = false
     @Published var errorMessage: String?
     @Published var toast: String?               // short confirmation, e.g. "Added to queue"
-    @Published var artwork: UIImage?              // cover for the current song, if the server has one
+    @Published var artwork: UIImage? {            // cover for the current song, if the server has one
+        didSet { if oldValue !== artwork { pushNowPlaying() } }   // keep the lock screen cover in step
+    }
     @Published var outputs: [MPDOutput] = []      // audio outputs configured on the server
     @Published var flashes: [String: Bool] = [:]   // row id -> true (success) / false (failed); briefly highlighted
 
     let client = MPDClient()
     private let idleClient = MPDClient()
     private let nowPlaying = NowPlayingController()
+    private let localStream = LocalStream()
+    private var connectedHost = ""
 
     private var sessionTask: Task<Void, Never>?
     private var tickTask: Task<Void, Never>?
@@ -80,6 +84,7 @@ final class PlayerModel: ObservableObject {
         sessionTask?.cancel()
         resetState()
         connectionKey = "\(host):\(port)"
+        connectedHost = host
         let art = artService
         Task { await art.configure(host: host, port: UInt16(clamping: port), password: password) }
         sessionTask = Task {
@@ -118,6 +123,7 @@ final class PlayerModel: ObservableObject {
         }
         resetState()
         nowPlaying.stop()
+        syncLocalStream()
     }
 
     /// Clears everything that belongs to the previous server.
@@ -132,7 +138,7 @@ final class PlayerModel: ObservableObject {
         queue = []
         outputs = []
         elapsed = 0
-        nowPlaying.update(status: status, song: nil)
+        pushNowPlaying()
     }
 
     /// Runs the idle listener and the heartbeat side by side until one of them fails.
@@ -191,7 +197,12 @@ final class PlayerModel: ObservableObject {
         elapsed = status.elapsed
         syncedElapsed = status.elapsed
         syncedAt = Date()
-        nowPlaying.update(status: status, song: current)
+        pushNowPlaying()
+        syncLocalStream()
+    }
+
+    private func pushNowPlaying() {
+        nowPlaying.update(status: status, song: current, queueCount: queue.count, cover: artwork)
     }
 
     private func tick() {
@@ -329,6 +340,30 @@ final class PlayerModel: ObservableObject {
         let list = try await client.outputs()
         try Task.checkCancellation()
         outputs = list
+        syncLocalStream()
+    }
+
+    // MARK: listen on this device
+
+    /// True when the server has an "httpd" (HTTP stream) output.
+    var hasStreamOutput: Bool { outputs.contains { $0.plugin == "httpd" } }
+
+    /// The address of the stream: the one typed in Settings, or the server's host on MPD's usual
+    /// stream port (8000).
+    var streamURL: URL? {
+        let typed = (UserDefaults.standard.string(forKey: "streamURL") ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let text = typed.isEmpty ? "http://\(connectedHost):8000/" : typed
+        guard let url = URL(string: text), ["http", "https"].contains(url.scheme?.lowercased()) else { return nil }
+        return url
+    }
+
+    /// Plays the stream here while MPD plays and its HTTP output is on; stops otherwise.
+    func syncLocalStream() {
+        let wanted = UserDefaults.standard.bool(forKey: "listenLocally")
+            && connected && status.isPlaying
+            && outputs.contains { $0.plugin == "httpd" && $0.enabled }
+        localStream.sync(url: wanted ? streamURL : nil)
     }
 
     func reloadOutputs() {
